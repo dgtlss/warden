@@ -33,6 +33,9 @@ final class AuthorizationSourceAnalyzer
     /** @var array<string, int> */
     private array $identities = [];
 
+    /** @var array<int, true> */
+    private array $mutatedExpressions = [];
+
     /** @var \Closure(): bool */
     private \Closure $deadline;
 
@@ -56,6 +59,7 @@ final class AuthorizationSourceAnalyzer
         $this->actionMiddleware = [];
         $this->actionAuthorizationRemoved = [];
         $this->identities = [];
+        $this->mutatedExpressions = [];
         $this->deadline = \Closure::fromCallable($timedOut);
         $finder = new NodeFinder();
         foreach ($sources as $path => $nodes) {
@@ -72,6 +76,13 @@ final class AuthorizationSourceAnalyzer
                     $this->classes[$class->namespacedName->toString()] = ['node' => $class, 'path' => $path];
                 }
             }
+        }
+        foreach ($sources as $nodes) {
+            if ($this->expired($timedOut)) {
+                return ['findings' => $this->findings, 'timed_out' => true];
+            }
+            $bindings = [];
+            $this->indexMutations($nodes, $bindings);
         }
         foreach ($sources as $path => $nodes) {
             if ($this->expired($timedOut)) {
@@ -118,6 +129,100 @@ final class AuthorizationSourceAnalyzer
 
     /**
      * @param Node|array<Node>|null $nodes
+     * @param array<string, array<int, true>> $bindings
+     */
+    private function indexMutations(Node|array|null $nodes, array &$bindings): void
+    {
+        if ($nodes === null || $this->expired($this->deadline)) {
+            return;
+        }
+        if (is_array($nodes)) {
+            foreach ($nodes as $node) {
+                $this->indexMutations($node, $bindings);
+                if ($this->expired($this->deadline)) {
+                    return;
+                }
+            }
+            return;
+        }
+        if ($nodes instanceof Node\FunctionLike) {
+            $local = [];
+            if ($nodes instanceof Node\Expr\Closure) {
+                foreach ($nodes->uses as $use) {
+                    if (is_string($use->var->name)) {
+                        $local[$use->var->name] = $bindings[$use->var->name] ?? [];
+                        if ($use->byRef) {
+                            $this->mutatedExpressions += $local[$use->var->name];
+                        }
+                    }
+                }
+            } elseif ($nodes instanceof Node\Expr\ArrowFunction) {
+                foreach ((new NodeFinder())->findInstanceOf($nodes->expr, Node\Expr\Variable::class) as $variable) {
+                    if (is_string($variable->name) && isset($bindings[$variable->name])) {
+                        $local[$variable->name] = $bindings[$variable->name];
+                    }
+                }
+                foreach ($nodes->params as $param) {
+                    if ($param->var instanceof Node\Expr\Variable && is_string($param->var->name)) {
+                        unset($local[$param->var->name]);
+                    }
+                }
+            }
+            $this->indexMutations($nodes instanceof Node\Expr\ArrowFunction ? $nodes->expr : $nodes->getStmts(), $local);
+            return;
+        }
+        if ($nodes instanceof Node\Expr\Assign || $nodes instanceof Node\Expr\AssignRef) {
+            $this->indexMutations($nodes->expr, $bindings);
+            if ($nodes->var instanceof Node\Expr\Variable && is_string($nodes->var->name)) {
+                $value = $nodes->expr;
+                while ($value instanceof Node\Expr\Assign) {
+                    $value = $value->expr;
+                }
+                $receiver = $value;
+                while ($receiver instanceof Node\Expr\MethodCall) {
+                    $receiver = $receiver->var;
+                }
+                $bindings[$nodes->var->name] = $receiver instanceof Node\Expr\Variable && is_string($receiver->name)
+                    ? ($bindings[$receiver->name] ?? [spl_object_id($value) => true]) : [spl_object_id($value) => true];
+                if ($nodes instanceof Node\Expr\AssignRef) {
+                    $this->mutatedExpressions += $bindings[$nodes->var->name];
+                }
+            }
+            return;
+        }
+        if ($nodes instanceof Node\Expr\MethodCall && !$nodes->isFirstClassCallable()
+            && in_array(strtolower($this->name($nodes->name)), ['middleware', 'withoutmiddleware', 'can', 'only', 'except', 'middlewarefor', 'withoutmiddlewarefor'], true)) {
+            $receiver = $nodes->var;
+            while ($receiver instanceof Node\Expr\MethodCall) {
+                $receiver = $receiver->var;
+            }
+            if ($receiver instanceof Node\Expr\Variable && is_string($receiver->name)) {
+                $this->mutatedExpressions += $bindings[$receiver->name] ?? [];
+            }
+        }
+        // Branch and loop assignments may leave the previous binding intact.
+        $conditional = $nodes instanceof Node\Stmt && !$nodes instanceof Node\Stmt\Expression
+            && !$nodes instanceof Node\Stmt\Namespace_ && !$nodes instanceof Node\Stmt\ClassLike;
+        $local = $conditional ? $bindings : [];
+        foreach ($nodes->getSubNodeNames() as $key) {
+            $value = $nodes->$key;
+            if ($value instanceof Node || is_array($value)) {
+                if ($conditional) {
+                    $this->indexMutations($value, $local);
+                } else {
+                    $this->indexMutations($value, $bindings);
+                }
+            }
+        }
+        if ($conditional) {
+            foreach ($local as $name => $identities) {
+                $bindings[$name] = ($bindings[$name] ?? []) + $identities;
+            }
+        }
+    }
+
+    /**
+     * @param Node|array<Node>|null $nodes
      * @param list<string> $middleware
      * @param list<string> $removed
      * @param array<string, list<string>> $requirements
@@ -128,25 +233,11 @@ final class AuthorizationSourceAnalyzer
             return;
         }
         if (is_array($nodes)) {
-            foreach ($nodes as $index => $node) {
-                $mutated = false;
-                if ($node instanceof Node\Stmt\Expression && $node->expr instanceof Node\Expr\Assign
-                    && $node->expr->var instanceof Node\Expr\Variable && is_string($node->expr->var->name)
-                    && $this->routeChain($node->expr->expr) !== []) {
-                    $variable = $node->expr->var->name;
-                    $mutated = (new NodeFinder())->findFirst(array_slice($nodes, $index + 1), function (Node $call) use ($variable): bool {
-                        if (!$call instanceof Node\Expr\MethodCall || $call->isFirstClassCallable()
-                            || !in_array(strtolower($this->name($call->name)), ['middleware', 'withoutmiddleware', 'can', 'only', 'except', 'middlewarefor', 'withoutmiddlewarefor'], true)) {
-                            return false;
-                        }
-                        $receiver = $call->var;
-                        while ($receiver instanceof Node\Expr\MethodCall) {
-                            $receiver = $receiver->var;
-                        }
-                        return $receiver instanceof Node\Expr\Variable && $receiver->name === $variable;
-                    }) instanceof Node;
+            foreach ($nodes as $node) {
+                if ($this->expired($this->deadline)) {
+                    return;
                 }
-                $this->routes($node, $path, $prefix, $middleware, $removed, $uncertain || $mutated, $requirements, $unknownRemoved || $mutated);
+                $this->routes($node, $path, $prefix, $middleware, $removed, $uncertain, $requirements, $unknownRemoved);
             }
             return;
         }
@@ -155,6 +246,9 @@ final class AuthorizationSourceAnalyzer
             while ($expression instanceof Node\Expr\Assign) {
                 $expression = $expression->expr;
             }
+            $mutated = isset($this->mutatedExpressions[spl_object_id($expression)]);
+            $uncertain = $uncertain || $mutated;
+            $unknownRemoved = $unknownRemoved || $mutated;
             $chain = $this->routeChain($expression);
             if ($chain !== []) {
                 $route = null;
@@ -172,7 +266,8 @@ final class AuthorizationSourceAnalyzer
                             if ($resourceOffset !== null) {
                                 $middleware = array_slice($middleware, 0, $resourceOffset);
                                 foreach ($middlewareFor as &$actionValues) {
-                                    $actionValues = $values === null || $actionValues === null ? null : [...$actionValues, ...$values];
+                                    $uncertain = $uncertain || $actionValues === null;
+                                    $actionValues = [...($actionValues ?? []), ...($values ?? [])];
                                 }
                                 unset($actionValues);
                             }
@@ -187,10 +282,18 @@ final class AuthorizationSourceAnalyzer
                         if ($methods === null) {
                             $uncertain = true;
                             $unknownRemoved = $unknownRemoved || $name === 'withoutmiddlewarefor';
+                            if ($name === 'middlewarefor') {
+                                // Unknown actions can replace any existing per-action entry, but preserve shared guarantees.
+                                foreach ($middlewareFor as &$actionValues) {
+                                    $actionValues = array_slice($middleware, $resourceOffset ?? 0);
+                                }
+                                unset($actionValues);
+                            }
                         } else {
                             foreach ($methods as $method) {
                                 if ($name === 'middlewarefor') {
-                                    $middlewareFor[$method] = $values === null ? null : [...array_slice($middleware, $resourceOffset ?? 0), ...$values];
+                                    $uncertain = $uncertain || $values === null;
+                                    $middlewareFor[$method] = [...array_slice($middleware, $resourceOffset ?? 0), ...($values ?? [])];
                                 } else {
                                     $withoutFor[$method] = $values;
                                 }
@@ -480,7 +583,14 @@ final class AuthorizationSourceAnalyzer
         if ($method === null) {
             return $result;
         }
-        foreach ((new NodeFinder())->find($method->stmts ?? [], static fn (Node $node): bool => $node instanceof Node\Stmt\Expression || $node instanceof Node\Stmt\Return_) as $statement) {
+        $statements = $method->stmts ?? [];
+        if ($methodName === 'middleware' && (count($statements) !== 1 || !$statements[0] instanceof Node\Stmt\Return_)) {
+            return ['middleware' => [], 'uncertain' => true];
+        }
+        foreach ($statements as $statement) {
+            if ($this->expired($this->deadline)) {
+                return ['middleware' => [], 'uncertain' => true];
+            }
             if ($statement instanceof Node\Stmt\Return_ && $methodName === 'middleware') {
                 if (!$statement->expr instanceof Node\Expr\Array_) {
                     $result['uncertain'] = true;
@@ -508,6 +618,13 @@ final class AuthorizationSourceAnalyzer
                 }
             } elseif ($statement instanceof Node\Stmt\Expression && $methodName === '__construct') {
                 $call = $statement->expr;
+                while ($call instanceof Node\Expr\Assign) {
+                    $call = $call->expr;
+                }
+                if (isset($this->mutatedExpressions[spl_object_id($call)])) {
+                    $result['uncertain'] = true;
+                    continue;
+                }
                 $setters = [];
                 while ($call instanceof Node\Expr\MethodCall && !$call->isFirstClassCallable()) {
                     if ($this->isThis($call->var)) {
@@ -556,6 +673,8 @@ final class AuthorizationSourceAnalyzer
                     $setters[] = $call;
                     $call = $call->var;
                 }
+            } else {
+                $result['uncertain'] = true;
             }
         }
         return $result;
@@ -582,19 +701,26 @@ final class AuthorizationSourceAnalyzer
         return $only === false || $except === false ? null : true;
     }
 
-    private function implementsInterface(string $name, string $interface, int $depth = 0): bool
+    private function implementsInterface(string $name, string $interface): bool
     {
-        if ($name === $interface) {
-            return true;
-        }
-        if ($depth > 20) {
-            return false;
-        }
-        $class = $this->classes[$name]['node'] ?? null;
-        $parents = $class === null ? ($this->interfaces[$name]->extends ?? []) : [...$class->implements, ...($class->extends === null ? [] : [$class->extends])];
-        foreach ($parents as $parent) {
-            if ($this->implementsInterface($parent->toString(), $interface, $depth + 1)) {
+        $pending = [$name];
+        $visited = [];
+        while ($pending !== []) {
+            if ($this->expired($this->deadline)) {
+                return false;
+            }
+            $name = array_pop($pending);
+            if ($name === $interface) {
                 return true;
+            }
+            if (isset($visited[$name])) {
+                continue;
+            }
+            $visited[$name] = true;
+            $class = $this->classes[$name]['node'] ?? null;
+            $parents = $class === null ? ($this->interfaces[$name]->extends ?? []) : [...$class->implements, ...($class->extends === null ? [] : [$class->extends])];
+            foreach ($parents as $parent) {
+                $pending[] = $parent->toString();
             }
         }
         return false;

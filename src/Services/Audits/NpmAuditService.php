@@ -91,7 +91,7 @@ class NpmAuditService implements AuditServiceInterface
             return AuditResult::failed($this->getName(), 'malformed_output', $lock->manager . ' audit returned an unexpected JSON value.');
         }
 
-        if (isset($decoded['error']) || isset($decoded['code'])) {
+        if ($lock->manager !== 'bun' && (isset($decoded['error']) || isset($decoded['code']))) {
             return AuditResult::failed($this->getName(), 'scanner_failed', $this->scannerError($decoded, $process, $lock->manager));
         }
 

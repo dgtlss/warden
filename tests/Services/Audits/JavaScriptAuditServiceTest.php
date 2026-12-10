@@ -19,6 +19,9 @@ final class JavaScriptAuditServiceTest extends TestCase
 
     private string $temporaryBasePath;
 
+    /** @var array<string, string|false> */
+    private array $originalConfigurationEnvironment = [];
+
     protected function setUp(): void
     {
         parent::setUp();
@@ -27,10 +30,21 @@ final class JavaScriptAuditServiceTest extends TestCase
         mkdir($this->temporaryBasePath, 0777, true);
         $this->app->setBasePath($this->temporaryBasePath);
         file_put_contents(base_path('composer.json'), '{}');
+        foreach (['HOME', 'XDG_CONFIG_HOME', 'npm_config_userconfig', 'NPM_CONFIG_USERCONFIG', 'npm_config_globalconfig', 'NPM_CONFIG_GLOBALCONFIG'] as $variable) {
+            $this->originalConfigurationEnvironment[$variable] = getenv($variable);
+            $location = base_path('test-environment/' . $variable);
+            if (in_array($variable, ['HOME', 'XDG_CONFIG_HOME'], true)) {
+                mkdir($location, 0777, true);
+            }
+            putenv($variable . '=' . $location);
+        }
     }
 
     protected function tearDown(): void
     {
+        foreach ($this->originalConfigurationEnvironment as $variable => $value) {
+            putenv($value === false ? $variable : $variable . '=' . $value);
+        }
         $this->app->setBasePath($this->originalBasePath);
         (new Filesystem())->deleteDirectory($this->temporaryBasePath);
         parent::tearDown();
@@ -94,6 +108,31 @@ final class JavaScriptAuditServiceTest extends TestCase
         self::assertSame($manager, $finding->metadata['package_manager']);
         self::assertSame('<2.0.0', $finding->metadata['affected_versions']);
         self::assertSame(1, (new AuditReport(new AuditContext(), [$result]))->exitCode());
+    }
+
+    #[DataProvider('bunPackageNamesResemblingErrorFields')]
+    public function testBunPackageNamesAreNotScannerErrorFields(string $package, int $exit): void
+    {
+        $this->project('bun');
+        foreach (['package.json', 'bun.lock'] as $path) {
+            file_put_contents(base_path($path), str_replace('example', $package, file_get_contents(base_path($path))));
+        }
+        $output = str_replace('example', $package, $this->vulnerableOutput('bun'));
+        $result = $this->scanner($output, $exit)->run(new AuditContext());
+        self::assertCount(1, $result->findings);
+        self::assertSame($package, $result->findings[0]->package);
+        self::assertSame($exit !== 2, $result->succeeded());
+        self::assertSame($exit === 2 ? 2 : 1, (new AuditReport(new AuditContext(), [$result]))->exitCode());
+    }
+
+    /** @return iterable<string, array{string, int}> */
+    public static function bunPackageNamesResemblingErrorFields(): iterable
+    {
+        foreach (['error', 'code'] as $package) {
+            foreach ([0, 1, 2] as $exit) {
+                yield $package . '-' . $exit => [$package, $exit];
+            }
+        }
     }
 
     #[DataProvider('invalidReports')]

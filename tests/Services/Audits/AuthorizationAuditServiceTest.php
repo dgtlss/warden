@@ -143,7 +143,10 @@ PHP);
         self::assertContains('source.blade.unescaped-output', array_column($source->findings, 'id'));
 
         config(['warden.audits.source.php_paths' => []]);
-        self::assertSame([], $this->runAudit()->findings);
+        $empty = $this->runAudit();
+        self::assertSame([], $empty->errors);
+        self::assertSame(0, $empty->coverage['scanned']);
+        self::assertSame([], $empty->findings);
     }
 
     public function testNestedGroupsClosuresRemovedMiddlewareAndResourceRoutes(): void
@@ -527,7 +530,7 @@ Route::resource('admin/overridden', UsersController::class)->only('index')->midd
 Route::resource('admin/merged', UsersController::class)->only('index', 'destroy')->middlewareFor('index', 'auth')->middleware('can:manage');
 Route::resource('admin/replaced', UsersController::class, ['only' => ['index'], 'middleware' => 'auth'])->middleware('can:manage');
 Route::resource('admin/options', UsersController::class, ['only' => ['index', 'destroy'], 'middleware' => 'auth', 'middleware_for' => ['index' => []]]);
-Route::resource('admin/excluded', UsersController::class, ['only' => ['index', 'destroy'], 'middleware' => 'auth', 'excluded_middleware_for' => ['destroy' => 'auth']]);
+Route::resource('admin/excluded', UsersController::class, ['only' => ['index', 'destroy'], 'middleware' => 'auth', 'excluded_middleware_for' => ['destroy' => ['auth']]]);
 PHP);
         $result = $this->runAudit();
         self::assertSame([], $result->errors);
@@ -720,6 +723,202 @@ PHP);
         self::assertSame([], $result->errors);
         self::assertSame([4, 5, 6], array_column($result->findings, 'line'));
         self::assertSame([true, false, false], array_column($result->findings, 'blocking'));
+    }
+
+    public function testLaterMutationsFollowRegistrationBindingsAndClosureCaptures(): void
+    {
+        config(['warden.audits.authorization.routes' => ['admin/*' => ['auth']]]);
+        $this->write('routes/web.php', <<<'PHP'
+<?php
+$route = Route::get('admin/first', fn () => 'ok');
+$route = Route::get('public/second', fn () => 'ok');
+$route->middleware('auth');
+$original = Route::get('admin/aliased', fn () => 'ok')->middleware('auth');
+$alias = $original;
+$original = Route::get('public/third', fn () => 'ok');
+$alias->withoutMiddleware('auth');
+$scoped = Route::get('admin/scoped', fn () => 'ok');
+$callback = function ($scoped) { $scoped->middleware('auth'); };
+$captured = Route::get('admin/captured', fn () => 'ok');
+$callback = function () use ($captured) { $captured->middleware('auth'); };
+$branch = Route::get('admin/branch', fn () => 'ok');
+if (config('replace')) { $branch = Route::get('public/branch', fn () => 'ok'); }
+$branch->middleware('auth');
+$fluent = Route::get('admin/fluent', fn () => 'ok')->middleware('auth');
+$fluentAlias = $fluent->name('fluent');
+$fluentAlias->withoutMiddleware('auth');
+$arrow = Route::get('admin/arrow', fn () => 'ok');
+$callback = fn () => $arrow->middleware('auth');
+$shadowed = Route::get('admin/shadowed', fn () => 'ok');
+$callback = fn ($shadowed) => $shadowed->middleware('auth');
+PHP);
+        $result = $this->runAudit();
+        self::assertSame([], $result->errors);
+        self::assertSame([2, 5, 9, 11, 13, 16, 19, 21], array_column($result->findings, 'line'));
+        self::assertSame([true, false, true, false, false, false, false, true], array_column($result->findings, 'blocking'));
+    }
+
+    public function testResourceUnknownAdditionsPreserveKnownMiddlewareButDynamicActionReplacementDoesNot(): void
+    {
+        config(['warden.audits.authorization.routes' => ['admin/*' => ['auth']]]);
+        $this->write('app/UsersController.php', '<?php class UsersController {}');
+        $this->write('routes/web.php', <<<'PHP'
+<?php
+Route::resource('admin/merged', UsersController::class)->only('destroy')->middlewareFor('destroy', 'auth')->middleware(config('additional'));
+Route::resource('admin/replaced', UsersController::class)->only('destroy')->middlewareFor('destroy', 'auth')->middlewareFor($actions, 'throttle:60,1');
+Route::middleware('auth')->group(function () {
+    Route::resource('admin/grouped', UsersController::class)->only('destroy')->middlewareFor('destroy', 'auth')->middlewareFor($actions, 'throttle:60,1');
+});
+Route::resource('admin/shared', UsersController::class)->only('destroy')->middleware('auth')->middlewareFor('destroy', 'auth')->middlewareFor($actions, 'throttle:60,1');
+Route::resource('admin/literal', UsersController::class)->only('destroy')->middlewareFor('destroy', 'auth')->middlewareFor('index', 'throttle:60,1');
+Route::resource('admin/restored', UsersController::class)->only('destroy')->middlewareFor('destroy', 'auth')->middlewareFor($actions, 'throttle:60,1')->middlewareFor('destroy', 'auth');
+Route::resource('admin/computed', UsersController::class)->only('destroy')->middleware('auth')->middlewareFor('destroy', config('additional'));
+PHP);
+        $result = $this->runAudit();
+        self::assertSame([], $result->errors);
+        self::assertSame([3], array_column($result->findings, 'line'));
+        self::assertSame('source.laravel.authorization.route-middleware-unresolved', $result->findings[0]->id);
+        self::assertFalse($result->findings[0]->blocking);
+    }
+
+    public function testStaticMiddlewareControlFlowCannotUnionMutuallyExclusiveReturnsOrNestedReturns(): void
+    {
+        config(['warden.audits.authorization.routes' => ['admin/*' => ['auth']], 'warden.audits.authorization.sensitive_actions' => []]);
+        $this->write('app/Controllers.php', <<<'PHP'
+<?php
+use Illuminate\Routing\Controllers\HasMiddleware;
+class ConditionalController implements HasMiddleware {
+    public static function middleware(): array {
+        if (config('protect')) { return ['auth']; }
+        return [];
+    }
+}
+class NestedController implements HasMiddleware {
+    public static function middleware(): array {
+        $callback = function () { return ['auth']; };
+        return [];
+    }
+}
+class NestedFunctionController implements HasMiddleware {
+    public static function middleware(): array {
+        function nestedMiddleware() { return ['auth']; }
+        return [];
+    }
+}
+class SimpleController implements HasMiddleware {
+    public static function middleware(): array { return ['auth']; }
+}
+PHP);
+        $this->write('routes/web.php', <<<'PHP'
+<?php
+Route::get('admin/conditional', [ConditionalController::class, 'index']);
+Route::get('admin/nested', [NestedController::class, 'index']);
+Route::get('admin/function', [NestedFunctionController::class, 'index']);
+Route::get('admin/simple', [SimpleController::class, 'index']);
+PHP);
+        $result = $this->runAudit();
+        self::assertSame([], $result->errors);
+        self::assertSame([2, 3, 4], array_column($result->findings, 'line'));
+        self::assertSame([false, false, false], array_column($result->findings, 'blocking'));
+        self::assertSame(['source.laravel.authorization.route-middleware-unresolved'], array_values(array_unique(array_column($result->findings, 'id'))));
+    }
+
+    public function testAssignedConstructorMiddlewareRegistersAndLaterOptionsMutationsRemainUnresolved(): void
+    {
+        config(['warden.audits.authorization.routes' => ['admin/*' => ['auth']], 'warden.audits.authorization.sensitive_actions' => []]);
+        $this->write('app/Controllers.php', <<<'PHP'
+<?php
+class ComputedController {
+    public function __construct() { $options = $this->middleware(config('protection')); }
+}
+class SimpleController {
+    public function __construct() { $options = $this->middleware('auth'); }
+}
+class MutatedController {
+    public function __construct() { $options = $this->middleware('auth'); $alias = $options; $alias->except('index'); }
+}
+class IndependentController {
+    public function __construct() { $this->middleware('auth'); $options = $this->middleware('throttle:60'); $options->except('index'); }
+}
+PHP);
+        $this->write('routes/web.php', <<<'PHP'
+<?php
+Route::get('admin/computed', [ComputedController::class, 'index']);
+Route::get('admin/simple', [SimpleController::class, 'index']);
+Route::get('admin/mutated', [MutatedController::class, 'index']);
+Route::get('admin/independent', [IndependentController::class, 'index']);
+PHP);
+        $result = $this->runAudit();
+        self::assertSame([], $result->errors);
+        self::assertSame([2, 4], array_column($result->findings, 'line'));
+        self::assertSame([false, false], array_column($result->findings, 'blocking'));
+        self::assertSame(['source.laravel.authorization.route-middleware-unresolved'], array_values(array_unique(array_column($result->findings, 'id'))));
+    }
+
+    public function testAssignedRouteMutationIndexVisitsEachStatementABoundedNumberOfTimesAndHonorsDeadline(): void
+    {
+        $source = '<?php ';
+        for ($index = 0; $index < 300; $index++) {
+            $source .= '$route' . $index . ' = Route::get("public/' . $index . '", fn () => "ok");';
+        }
+        $nodes = (new \PhpParser\ParserFactory())->createForNewestSupportedVersion()->parse($source) ?? [];
+        $visits = (object) ['count' => 0];
+        foreach ($nodes as $index => $node) {
+            self::assertInstanceOf(\PhpParser\Node\Stmt\Expression::class, $node);
+            $nodes[$index] = new class($node->expr, $visits) extends \PhpParser\Node\Stmt\Expression {
+                public function __construct(\PhpParser\Node\Expr $expr, private readonly object $visits) { parent::__construct($expr); }
+
+                public function getSubNodeNames(): array { $this->visits->count++; return parent::getSubNodeNames(); }
+            };
+        }
+        $analyzer = $this->app->make(AuthorizationSourceAnalyzer::class);
+        $result = $analyzer->analyze(['routes/web.php' => $nodes], [], [], [], static fn (): bool => false);
+        self::assertFalse($result['timed_out']);
+        self::assertSame([], $result['findings']);
+        self::assertLessThanOrEqual(300 * 10, $visits->count);
+
+        $checks = 0;
+        $result = $analyzer->analyze(['routes/web.php' => $nodes], [], [], [], static function () use (&$checks): bool { return ++$checks >= 80; });
+        self::assertTrue($result['timed_out']);
+        self::assertLessThanOrEqual(85, $checks);
+    }
+
+    public function testSharedInterfaceAncestorsAreVisitedOncePerContractCheck(): void
+    {
+        $source = '<?php interface Left0 {} interface Right0 {} ';
+        for ($level = 1; $level <= 14; $level++) {
+            $previous = $level - 1;
+            $source .= "interface Left{$level} extends Left{$previous}, Right{$previous} {} interface Right{$level} extends Left{$previous}, Right{$previous} {} ";
+        }
+        $source .= 'class GraphController implements Left14 { public static function middleware(): array { return ["auth"]; } } Route::get("admin/graph", [GraphController::class, "index"]);';
+        $nodes = (new \PhpParser\ParserFactory())->createForNewestSupportedVersion()->parse($source) ?? [];
+        $nodes = (new \PhpParser\NodeTraverser(new \PhpParser\NodeVisitor\NameResolver()))->traverse($nodes);
+
+        $visits = (object) ['count' => 0];
+        foreach ($nodes as $node) {
+            if (!$node instanceof \PhpParser\Node\Stmt\Interface_) {
+                continue;
+            }
+            foreach ($node->extends as $index => $parent) {
+                $counted = new class($parent->toString()) extends \PhpParser\Node\Name {
+                    public object $visits;
+
+                    public function toString(): string { $this->visits->count++; return parent::toString(); }
+                };
+                $counted->visits = $visits;
+                $node->extends[$index] = $counted;
+            }
+        }
+        $result = $this->app->make(AuthorizationSourceAnalyzer::class)->analyze(['routes/web.php' => $nodes], ['admin/*' => ['auth']], [], [], static fn (): bool => false);
+        self::assertFalse($result['timed_out']);
+        self::assertCount(1, $result['findings']);
+        self::assertTrue($result['findings'][0]->blocking);
+        self::assertLessThanOrEqual(56, $visits->count);
+
+        $visits->count = 0;
+        $result = $this->app->make(AuthorizationSourceAnalyzer::class)->analyze(['routes/web.php' => $nodes], ['admin/*' => ['auth']], [], [], static fn (): bool => $visits->count >= 5);
+        self::assertTrue($result['timed_out']);
+        self::assertLessThanOrEqual(6, $visits->count);
     }
 
     private function runAudit(): AuditResult

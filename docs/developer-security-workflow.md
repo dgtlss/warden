@@ -69,6 +69,8 @@ Statically identifiable protected routes missing the configured middleware are h
 
 Resource action filters and action-specific middleware additions/exclusions are applied in registration order. Static controller middleware counts only through Laravel's `HasMiddleware` contract; recognizable legacy `authorizeResource()` calls contribute their generated `can:` middleware. Computed filters, unknown exclusions and later mutations of assigned route variables remain advisory when effective protection cannot be established.
 
+Static middleware methods with control flow remain unresolved instead of combining alternative return values. Later route and controller-option mutations follow registration bindings and aliases; Warden reports uncertainty rather than executing those mutations.
+
 Other findings are advisory: sensitive controller actions without recognizable authorization, unfiltered request data passed to model write methods, and wildcard/default Sanctum token abilities. Authentication alone does not establish authorization. Middleware, policy calls and recognizable FormRequest authorization are considered where statically visible. A finding is a review request, not proof of an access-control vulnerability; receiver types and authorization implemented in custom services can remain unknown.
 
 Every rule supports the existing `enforced`, `advisory`, or `off` overrides. Use fingerprints and reviewed expiring suppressions for individual exceptions. Evidence, locations and remediation describe what was observed and how to verify the boundary with application tests.
