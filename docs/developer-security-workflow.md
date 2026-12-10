@@ -47,6 +47,8 @@ Without a base, discovered surfaces are introduced. With a base, introduced/chan
 
 The `authorization` audit parses selected PHP source without executing route definitions. It uses the source audit's paths, exclusions and file limits. Parse/read/timeout failures make coverage incomplete.
 
+Partial audit configuration retains the default source paths and exclusions. An explicit empty `source.php_paths` list disables PHP source discovery.
+
 Configure explicit route requirements in `config/warden.php`:
 
 ```php

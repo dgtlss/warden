@@ -122,6 +122,30 @@ PHP);
         self::assertSame('source.laravel.authorization.route-middleware', $result->findings[0]->id);
     }
 
+    public function testPartialAuditConfigurationRetainsSourceDiscoveryDefaults(): void
+    {
+        config(['warden.audits' => ['authorization' => ['routes' => ['admin/*' => ['auth']]]]]);
+        $this->write('routes/web.php', "<?php Route::get('admin/users', fn () => 'ok');");
+        $this->write('app/Dangerous.php', "<?php Http::withoutVerifying();");
+        $this->write('resources/views/unsafe.blade.php', '{!! $untrusted !!}');
+        $this->write('vendor/invalid.php', '<?php invalid syntax');
+        $this->write('node_modules/invalid.php', '<?php invalid syntax');
+
+        $result = $this->runAudit();
+        self::assertSame([], $result->errors);
+        self::assertCount(1, $result->findings);
+        self::assertTrue($result->findings[0]->blocking);
+        self::assertSame(2, $result->coverage['scanned']);
+
+        $source = $this->app->make(\Dgtlss\Warden\Services\Audits\SourceAuditService::class)->run(new AuditContext());
+        self::assertSame([], $source->errors);
+        self::assertContains('source.php.tls-verification-disabled', array_column($source->findings, 'id'));
+        self::assertContains('source.blade.unescaped-output', array_column($source->findings, 'id'));
+
+        config(['warden.audits.source.php_paths' => []]);
+        self::assertSame([], $this->runAudit()->findings);
+    }
+
     public function testNestedGroupsClosuresRemovedMiddlewareAndResourceRoutes(): void
     {
         config(['warden.audits.authorization.routes' => ['admin/*' => ['auth', 'can:manage-users']]]);
