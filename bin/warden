@@ -3,6 +3,9 @@
 
 declare(strict_types=1);
 
+// Dependency diagnostics must not corrupt machine-readable stdout.
+ini_set('display_errors', 'stderr');
+
 // Composer's proxy points at the scanner installation, never the inspected project.
 $autoload = $GLOBALS['_composer_autoload_path'] ?? dirname(__DIR__) . '/vendor/autoload.php';
 if (!is_string($autoload) || !is_file($autoload)) {

@@ -62,6 +62,24 @@ final class PreflightTest extends TestCase
         self::assertStringNotContainsString('php bootstrap/app.php', $process->getOutput());
     }
 
+    public function testTrustedScannerAutoloadDiagnosticsStayOffJsonStdout(): void
+    {
+        $scanner = $this->target . '/trusted-scanner';
+        mkdir($scanner . '/bin', 0755, true);
+        mkdir($scanner . '/vendor');
+        copy(dirname(__DIR__, 2) . '/bin/warden', $scanner . '/bin/warden');
+        file_put_contents($scanner . '/vendor/autoload.php', '<?php trigger_error("trusted scanner diagnostic", E_USER_WARNING); require '
+            . var_export(dirname(__DIR__, 2) . '/vendor/autoload.php', true) . ';');
+        $this->json('composer.json', ['name' => 'example/target']);
+        $process = new Process([PHP_BINARY, $scanner . '/bin/warden', 'preflight', $this->target, '--format=json'], $this->target);
+        $process->mustRun();
+
+        $report = json_decode($process->getOutput(), true, flags: JSON_THROW_ON_ERROR);
+        self::assertSame('completed', $report['status']);
+        self::assertStringContainsString('trusted scanner diagnostic', $process->getErrorOutput());
+        self::assertStringNotContainsString('trusted scanner diagnostic', $process->getOutput());
+    }
+
     public function testInsecureConfigurationGatesAndOutputScrubsSecretsAndScripts(): void
     {
         $this->json('composer.json', [
