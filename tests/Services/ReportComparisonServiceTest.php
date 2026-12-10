@@ -31,7 +31,7 @@ final class ReportComparisonServiceTest extends TestCase
         self::assertSame('resolved', $comparison['resolved'][0]['id']);
         $schema = json_decode(file_get_contents(dirname(__DIR__, 2) . '/resources/schemas/warden-comparison-1.0.0.json'), false, flags: JSON_THROW_ON_ERROR);
         self::assertTrue((new \Opis\JsonSchema\Validator())->validate(json_decode(json_encode($comparison, JSON_THROW_ON_ERROR)), $schema)->isValid());
-        $gated = $current->withIntroducedFindings(array_column($comparison['introduced'], 'fingerprint'));
+        $gated = (new ReportComparisonService())->applyGate($current, $comparison);
         self::assertFalse($gated->failsGate($existing));
         self::assertTrue($gated->failsGate($introduced));
         self::assertCount(2, $gated->findings());
@@ -60,6 +60,30 @@ final class ReportComparisonServiceTest extends TestCase
         $finding = $this->finding('repeat');
         $comparison = (new ReportComparisonService())->compare($this->data($this->report([$finding])), $this->report([$finding, $finding]));
         self::assertSame(['introduced' => 1, 'existing' => 1, 'resolved' => 0], $comparison['summary']);
+    }
+
+    public function testNewAdvisoryCannotReactivateExistingBlockerWithSameFingerprint(): void
+    {
+        $blocking = $this->finding('same');
+        $advisory = $blocking->withBlocking(false);
+        $current = $this->report([$blocking, $advisory]);
+        $service = new ReportComparisonService();
+        $comparison = $service->compare($this->data($this->report([$blocking])), $current);
+        $gated = $service->applyGate($current, $comparison);
+        self::assertSame(0, $gated->exitCode());
+        self::assertFalse($gated->failsGate($blocking));
+        self::assertSame(['introduced' => 1, 'existing' => 1, 'resolved' => 0], $comparison['summary']);
+    }
+
+    public function testGateKeepsTheIntroducedOccurrenceWithItsOwnEvidence(): void
+    {
+        $old = $this->finding('same');
+        $new = new Finding('same', 'test', 'Another occurrence', Severity::High, 'Different evidence', path: 'app/Test.php', line: 10);
+        $current = $this->report([$old, $new]);
+        $service = new ReportComparisonService();
+        $gated = $service->applyGate($current, $service->compare($this->data($this->report([$old])), $current));
+        self::assertFalse($gated->failsGate($old));
+        self::assertTrue($gated->failsGate($new));
     }
 
     public function testIncompleteCurrentReportCannotClaimResolvedFindings(): void

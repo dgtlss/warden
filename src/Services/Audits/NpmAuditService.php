@@ -52,6 +52,7 @@ class NpmAuditService implements AuditServiceInterface
         }
 
         if ($lock->manager === 'pnpm') {
+            $command[] = '--config.ignore-pnpmfile=true';
             // Reset pnpm's mutually exclusive selectors so local production/only settings cannot narrow all scope.
             array_push($command, ...($auditContext->scope === 'production'
                 ? ['--prod', '--only=prod', '--optional']

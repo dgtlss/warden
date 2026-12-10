@@ -24,6 +24,9 @@ final class AuthorizationSourceAnalyzer
     /** @var array<string, list<list<string>>> */
     private array $actionMiddleware = [];
 
+    /** @var array<string, bool> */
+    private array $actionAuthorizationRemoved = [];
+
     /** @var array<string, int> */
     private array $identities = [];
 
@@ -47,6 +50,7 @@ final class AuthorizationSourceAnalyzer
         $this->classes = [];
         $this->findings = [];
         $this->actionMiddleware = [];
+        $this->actionAuthorizationRemoved = [];
         $this->identities = [];
         $this->deadline = \Closure::fromCallable($timedOut);
         $finder = new NodeFinder();
@@ -78,9 +82,11 @@ final class AuthorizationSourceAnalyzer
                 if (!$method->isPublic() || !in_array($action, $sensitiveActions, true) || $method->stmts === null) {
                     continue;
                 }
-                if (!$this->authorized($method, $action) && !$this->controllerAuthorized($name, $action)
+                $routes = $this->actionMiddleware[$name . '@' . $action] ?? [];
+                $controllerAuthorized = $routes === [] ? $this->controllerAuthorized($name, $action)
+                    : (!($this->actionAuthorizationRemoved[$name . '@' . $action] ?? false) && $this->constructorAuthorized($name, $action));
+                if (!$this->authorized($method, $action) && !$controllerAuthorized
                     && !$this->formRequestAuthorized($method)) {
-                    $routes = $this->actionMiddleware[$name . '@' . $action] ?? [];
                     if ($routes !== [] && array_filter($routes, fn (array $middleware): bool => !$this->hasAuthorizationMiddleware($middleware)) === []) {
                         continue;
                     }
@@ -134,6 +140,12 @@ final class AuthorizationSourceAnalyzer
                         } else {
                             $removed = [...$removed, ...($values ?? [])];
                         }
+                    } elseif ($name === 'can') {
+                        $value = $this->canMiddleware($this->argument($call, 0, 'ability'), $this->argument($call, 1, 'models'));
+                        $uncertain = $uncertain || $value === null;
+                        if ($value !== null) {
+                            $middleware[] = $value;
+                        }
                     } elseif ($name === 'prefix') {
                         $value = $this->literal($this->argument($call, 0, 'prefix'));
                         $uncertain = $uncertain || $value === null;
@@ -164,27 +176,58 @@ final class AuthorizationSourceAnalyzer
                                 'Review the effective route middleware with route:list and add tests for unauthenticated and unauthorized requests.', $path, $call);
                         }
                         return;
-                    } elseif (in_array($name, ['get', 'post', 'put', 'patch', 'delete', 'options', 'any', 'match', 'resource', 'apiresource'], true)) {
+                    } elseif (in_array($name, ['get', 'post', 'put', 'patch', 'delete', 'options', 'any', 'match', 'resource', 'apiresource', 'resources', 'apiresources'], true)) {
                         $route = $call;
                     } elseif ($name === 'only') {
-                        $only = $this->strings($this->argument($call, 0, 'methods'));
+                        $only = $this->stringArguments($call);
                     } elseif ($name === 'except') {
-                        $except = $this->strings($this->argument($call, 0, 'methods')) ?? [];
+                        $except = $this->stringArguments($call) ?? [];
                     }
                 }
                 if ($route !== null) {
                     $name = strtolower($this->name($route->name));
                     $uri = $this->literal($this->argument($route, $name === 'match' ? 1 : 0, in_array($name, ['resource', 'apiresource'], true) ? 'name' : 'uri'));
                     $action = $this->argument($route, $name === 'match' ? 2 : 1, in_array($name, ['resource', 'apiresource'], true) ? 'controller' : 'action');
-                    if (in_array($name, ['resource', 'apiresource'], true)) {
-                        $class = $this->className($action);
-                        $parameter = $uri === null ? 'resource' : str_replace('-', '_', Str::singular(basename($uri)));
-                        $actions = ['index' => '', 'create' => '/create', 'store' => '', 'show' => '/{' . $parameter . '}', 'edit' => '/{' . $parameter . '}/edit', 'update' => '/{' . $parameter . '}', 'destroy' => '/{' . $parameter . '}'];
-                        foreach ($actions as $method => $suffix) {
-                            if (($name === 'apiresource' && in_array($method, ['create', 'edit'], true)) || ($only !== null && !in_array($method, $only, true)) || in_array($method, $except, true)) {
-                                continue;
+                    if (in_array($name, ['resource', 'apiresource', 'resources', 'apiresources'], true)) {
+                        $plural = in_array($name, ['resources', 'apiresources'], true);
+                        $options = $this->argument($route, $plural ? 1 : 2, 'options');
+                        if ($options instanceof Node\Expr\Array_) {
+                            foreach ($options->items as $item) {
+                                $key = $this->literal($item->key);
+                                $values = $this->strings($item->value);
+                                $uncertain = $uncertain || $values === null;
+                                if ($key === 'only') {
+                                    $only = $values;
+                                } elseif ($key === 'except') {
+                                    $except = $values ?? [];
+                                } elseif ($key === 'middleware') {
+                                    array_push($middleware, ...($values ?? []));
+                                } elseif ($key === 'withoutMiddleware') {
+                                    array_push($removed, ...($values ?? []));
+                                } else {
+                                    $uncertain = true;
+                                }
                             }
-                            $this->route($path, $route, $uri === null || $prefix === null ? null : trim($prefix . '/' . $uri . $suffix, '/'), $middleware, $removed, $uncertain, $class, $method, $requirements);
+                        } elseif ($options instanceof \PhpParser\Node) {
+                            $uncertain = true;
+                        }
+                        $registrations = [[$uri, $action]];
+                        if ($plural) {
+                            $registrations = [];
+                            $map = $this->argument($route, 0, 'resources');
+                            if ($map instanceof Node\Expr\Array_) {
+                                foreach ($map->items as $item) {
+                                    $registrations[] = [$this->literal($item->key), $item->value];
+                                }
+                            } else {
+                                $this->add('route-middleware-unresolved', 'Resource routes could not be resolved',
+                                    'A plural resource registration uses a dynamic resource map.',
+                                    'Review the effective route list and test configured protected paths.', $path, $route);
+                            }
+                        }
+                        foreach ($registrations as [$resource, $controller]) {
+                            $this->resourceRoutes($path, $route, $resource, $controller, str_starts_with($name, 'api'),
+                                $only, $except, $prefix, $middleware, $removed, $uncertain, $requirements);
                         }
                     } else {
                         [$class, $method] = $this->controllerAction($action);
@@ -202,6 +245,72 @@ final class AuthorizationSourceAnalyzer
         }
     }
 
+    /**
+     * @param list<string>|null $only
+     * @param list<string> $except
+     * @param list<string> $middleware
+     * @param list<string> $removed
+     * @param array<string, list<string>> $requirements
+     */
+    private function resourceRoutes(string $path, Node $node, ?string $resource, ?Node $controller, bool $api, ?array $only,
+        array $except, ?string $prefix, array $middleware, array $removed, bool $uncertain, array $requirements): void
+    {
+        $segments = $resource === null ? [] : explode('.', $resource);
+        $parts = [];
+        foreach ($segments as $index => $segment) {
+            $parts[] = $segment;
+            if ($index < count($segments) - 1) {
+                $parts[] = '{' . str_replace('-', '_', Str::singular(basename($segment))) . '}';
+            }
+        }
+        $uri = $resource === null ? null : implode('/', $parts);
+        $parameter = $resource === null ? 'resource' : str_replace('-', '_', Str::singular(basename($segments[count($segments) - 1])));
+        $actions = ['index' => '', 'create' => '/create', 'store' => '', 'show' => '/{' . $parameter . '}',
+            'edit' => '/{' . $parameter . '}/edit', 'update' => '/{' . $parameter . '}', 'destroy' => '/{' . $parameter . '}'];
+        foreach ($actions as $method => $suffix) {
+            if (($api && in_array($method, ['create', 'edit'], true)) || ($only !== null && !in_array($method, $only, true)) || in_array($method, $except, true)) {
+                continue;
+            }
+            $this->route($path, $node, $uri === null || $prefix === null ? null : trim($prefix . '/' . $uri . $suffix, '/'),
+                $middleware, $removed, $uncertain, $this->className($controller), $method, $requirements);
+        }
+    }
+
+    /** @return list<string>|null */
+    private function stringArguments(Node\Expr\CallLike $call): ?array
+    {
+        $values = [];
+        foreach ($call->getArgs() as $argument) {
+            $strings = $this->strings($argument->value);
+            if ($argument->unpack || $strings === null) {
+                return null;
+            }
+            array_push($values, ...$strings);
+        }
+        return $values;
+    }
+
+    private function canMiddleware(?Node $ability, ?Node $models): ?string
+    {
+        $name = $this->literal($ability);
+        if ($name === null) {
+            return null;
+        }
+        $values = [];
+        if ($models instanceof \PhpParser\Node && !$models instanceof Node\Expr\Array_) {
+            $model = $this->className($models);
+            return $model === null ? null : 'can:' . $name . ',' . $model;
+        }
+        foreach ($models instanceof Node\Expr\Array_ ? $models->items : [] as $item) {
+            $value = $this->className($item->value);
+            if ($item->unpack || $value === null) {
+                return null;
+            }
+            $values[] = $value;
+        }
+        return 'can:' . $name . ($values === [] ? '' : ',' . implode(',', $values));
+    }
+
     /** @param list<string> $middleware
      *  @param list<string> $removed
      *  @param array<string, list<string>> $requirements
@@ -215,6 +324,8 @@ final class AuthorizationSourceAnalyzer
         $middleware = array_values(array_filter($middleware, fn (string $value): bool => !$this->containsMiddleware($removed, $value)));
         if ($class !== null && $method !== null) {
             $this->actionMiddleware[$class . '@' . $method][] = $middleware;
+            $this->actionAuthorizationRemoved[$class . '@' . $method] = ($this->actionAuthorizationRemoved[$class . '@' . $method] ?? false)
+                || $this->hasAuthorizationMiddleware($removed) || in_array('can', $removed, true);
         }
         if ($requirements === []) {
             return;

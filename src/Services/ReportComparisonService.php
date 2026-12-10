@@ -128,4 +128,25 @@ final class ReportComparisonService
             throw new InvalidArgumentException('Comparison report has inconsistent finding counts.');
         }
     }
+
+    /** @param array<string, mixed> $comparison */
+    public function applyGate(AuditReport $current, array $comparison): AuditReport
+    {
+        $remaining = [];
+        foreach ($comparison['introduced'] as $finding) {
+            $key = hash('sha256', json_encode($finding, JSON_THROW_ON_ERROR));
+            $remaining[$key] = ($remaining[$key] ?? 0) + 1;
+        }
+
+        $introduced = [];
+        foreach ($current->findings() as $finding) {
+            $key = hash('sha256', json_encode($finding, JSON_THROW_ON_ERROR));
+            if (($remaining[$key] ?? 0) > 0) {
+                $introduced[] = $finding;
+                $remaining[$key]--;
+            }
+        }
+
+        return $current->withIntroducedFindings($introduced);
+    }
 }

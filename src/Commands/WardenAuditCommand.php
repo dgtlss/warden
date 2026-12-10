@@ -111,7 +111,7 @@ final class WardenAuditCommand extends Command
             try {
                 $comparison = (new ReportComparisonService())->compare($baseReport, $auditReport);
                 if ((bool) $this->option('only-new')) {
-                    $auditReport = $auditReport->withIntroducedFindings(array_column($comparison['introduced'], 'fingerprint'));
+                    $auditReport = (new ReportComparisonService())->applyGate($auditReport, $comparison);
                 }
                 $comparison['gate'] = ['mode' => (bool) $this->option('only-new') ? 'introduced' : 'all',
                     'fail_on' => $failOn, 'exit_code' => $auditReport->exitCode()];

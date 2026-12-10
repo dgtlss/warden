@@ -71,6 +71,37 @@ final readonly class JavaScriptLockfile
 
     public function auditCoverageProblem(): ?string
     {
+        if ($this->manager === 'pnpm') {
+            if (!empty($this->manifest['configDependencies']) || !empty($this->manifest['pnpm']['configDependencies'])) {
+                return 'pnpm configuration dependencies may install or execute code during audit; use a separately reviewed configuration.';
+            }
+            $directory = base_path();
+            while (true) {
+                $workspace = $directory . '/pnpm-workspace.yaml';
+                if (is_file($workspace)) {
+                    try {
+                        $settings = Yaml::parseFile($workspace, Yaml::PARSE_EXCEPTION_ON_INVALID_TYPE);
+                    } catch (\Throwable) {
+                        return 'pnpm workspace configuration could not be safely verified before invoking the audit.';
+                    }
+                    if (!is_array($settings) || !empty($settings['configDependencies']) || !empty($settings['config-dependencies'])) {
+                        return 'pnpm configuration dependencies may install or execute code during audit; use a separately reviewed configuration.';
+                    }
+                }
+                $npmrc = $directory . '/.npmrc';
+                if (is_file($npmrc)) {
+                    $contents = @file_get_contents($npmrc);
+                    if ($contents === false || preg_match('/^\s*(?:config[-_]?dependencies|userconfig|globalconfig|workspace[-_]?dir|lockfile[-_]?dir)\b/im', $contents) === 1) {
+                        return 'pnpm configuration dependencies or redirected configuration cannot be safely audited.';
+                    }
+                }
+                $parent = dirname($directory);
+                if ($parent === $directory) {
+                    break;
+                }
+                $directory = $parent;
+            }
+        }
         if ($this->manager !== 'bun' || $this->path === null) {
             return null;
         }

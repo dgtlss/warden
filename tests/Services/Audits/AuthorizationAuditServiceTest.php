@@ -18,6 +18,76 @@ final class AuthorizationAuditServiceTest extends TestCase
 
     private string $temporaryBasePath;
 
+    public function testPluralNestedAndVariadicResourceFormsCannotSkipProtectionChecks(): void
+    {
+        config(['warden.audits.authorization.routes' => ['admin/*' => ['auth']], 'warden.audits.authorization.sensitive_actions' => []]);
+        $this->write('app/UsersController.php', '<?php class UsersController {}');
+        $this->write('routes/web.php', <<<'PHP'
+<?php
+use Illuminate\Support\Facades\Route;
+Route::apiResources(['admin/users' => UsersController::class]);
+Route::apiResource('admin.members', UsersController::class)->only('index', 'destroy');
+Route::apiResource('admin.projects', UsersController::class)->except('index', 'show', 'store', 'update');
+PHP);
+        $result = $this->runAudit();
+        self::assertSame([], $result->errors);
+        self::assertCount(8, $result->findings);
+        self::assertSame(['source.laravel.authorization.route-middleware'], array_values(array_unique(array_column($result->findings, 'id'))));
+        foreach ($result->findings as $finding) {
+            self::assertTrue($finding->blocking);
+        }
+    }
+
+    public function testCanRouteShorthandEstablishesAuthorizationMiddleware(): void
+    {
+        config(['warden.audits.authorization.routes' => [
+            'admin/users' => ['auth', 'can:manage-users'],
+            'admin/users/{user}' => ['auth', 'can:update,user'],
+            'admin/models' => ['auth', 'can:create,App\\Models\\User'],
+        ]]);
+        $this->write('routes/web.php', <<<'PHP'
+<?php
+use Illuminate\Support\Facades\Route;
+use App\Models\User;
+Route::get('admin/users', fn () => 'ok')->middleware('auth')->can('manage-users');
+Route::put('admin/users/{user}', fn () => 'ok')->middleware('auth')->can('update', ['user']);
+Route::post('admin/models', fn () => 'ok')->middleware('auth')->can('create', User::class);
+PHP);
+        self::assertSame([], $this->runAudit()->findings);
+    }
+
+    public function testResourceOptionsSupplyEffectiveMiddlewareAndActionRestrictions(): void
+    {
+        config(['warden.audits.authorization.routes' => ['admin/*' => ['auth']]]);
+        $this->write('app/UsersController.php', '<?php class UsersController {}');
+        $this->write('routes/web.php', <<<'PHP'
+<?php
+use Illuminate\Support\Facades\Route;
+Route::apiResources(['admin/users' => UsersController::class], ['only' => ['index'], 'middleware' => ['auth']]);
+Route::resource('admin/groups', UsersController::class, ['only' => ['index'], 'middleware' => 'auth']);
+PHP);
+        self::assertSame([], $this->runAudit()->findings);
+    }
+
+    public function testRemovedControllerMiddlewareCannotAuthorizeSensitiveAction(): void
+    {
+        $this->write('app/UsersController.php', <<<'PHP'
+<?php
+class UsersController {
+    public function __construct() { $this->middleware('can:manage-users'); $this->authorizeResource(User::class, 'user'); }
+    public function destroy() {}
+}
+PHP);
+        $this->write('routes/web.php', <<<'PHP'
+<?php
+use Illuminate\Support\Facades\Route;
+Route::delete('users/{user}', [UsersController::class, 'destroy'])->withoutMiddleware(['can:manage-users', 'can:delete,user']);
+PHP);
+        $result = $this->runAudit();
+        self::assertCount(1, $result->findings);
+        self::assertSame('source.laravel.authorization.sensitive-action', $result->findings[0]->id);
+    }
+
     protected function setUp(): void
     {
         parent::setUp();

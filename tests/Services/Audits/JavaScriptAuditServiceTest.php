@@ -54,6 +54,7 @@ final class JavaScriptAuditServiceTest extends TestCase
         }
 
         if ($manager === 'pnpm') {
+            $expected[] = '--config.ignore-pnpmfile=true';
             array_push($expected, ...($scope === 'production'
                 ? ['--prod', '--only=prod', '--optional']
                 : ['--prod=false', '--dev=false', '--only=null', '--optional']));
