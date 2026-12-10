@@ -33,7 +33,7 @@ This is **partial static metadata inspection**, not a vulnerability database aud
 
 ## Gate and comparison
 
-The default `--fail-on=high` gates insecure HTTP/Git transport, disabled Composer secure HTTP, unrestricted Composer plugins, and an explicit unrestricted JavaScript build policy. Ordinary scripts, explicit plugin permissions, custom HTTPS repositories, plugin packages, autoloaded files and lifecycle metadata are advisory. These describe execution surfaces, not established vulnerabilities.
+The default `--fail-on=high` gates insecure HTTP/Git transport, disabled Composer secure HTTP, unrestricted Composer plugin selectors (including `*`, `**` and `*/*`), and an explicit unrestricted JavaScript build policy. Ordinary scripts, explicit plugin permissions, custom HTTPS repositories, plugin packages, autoloaded files and lifecycle metadata are advisory. These describe execution surfaces, not established vulnerabilities.
 
 `--fail-on=low|medium|high|critical|never` selects the severity threshold, including advisory surfaces when explicitly lowered. Exit codes:
 
@@ -43,7 +43,7 @@ The default `--fail-on=high` gates insecure HTTP/Git transport, disabled Compose
 
 `--base-ref=<git-ref>` requires Git and a locally available commit in the target repository. References are verified with `git rev-parse --verify --end-of-options <ref>^{commit}`, then fixed filenames are read from that verified SHA with `git ls-tree`/`git show`. No checkout, worktree, shell, external diff, hook, fsmonitor, or package manager is used. Network protocols and lazy object fetching are disabled. Each Git command has a ten-second timeout and a 5 MiB output limit. A manifest absent at the base is expected when introducing a project. Failed commit/blob reads are operational errors. Nested project roots are supported.
 
-Only introduced and changed surfaces can gate with a base reference. Existing and resolved surfaces remain in JSON, including their severity and default blocking classification, with `gating: false`. Hidden canonical fingerprints detect script-body and repository changes without printing their contents. Without a baseline, all current surfaces are classified as introduced.
+Only introduced and changed surfaces can gate with a base reference. Existing and resolved surfaces remain in JSON, including their severity and default blocking classification, with `gating: false`. Hidden canonical fingerprints detect script-body and repository changes without printing their contents. Plugin-policy fingerprints include every allowed and denied selector in its original order, so removing a denial or reordering first-match rules is visible. Without a baseline, all current surfaces are classified as introduced.
 
 ## JSON contract
 

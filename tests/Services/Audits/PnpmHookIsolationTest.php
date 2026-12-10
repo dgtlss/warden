@@ -8,6 +8,7 @@ use Dgtlss\Warden\Services\Audits\NpmAuditService;
 use Dgtlss\Warden\Tests\TestCase;
 use Dgtlss\Warden\ValueObjects\AuditContext;
 use Illuminate\Filesystem\Filesystem;
+use PHPUnit\Framework\Attributes\DataProvider;
 use Symfony\Component\Process\ExecutableFinder;
 use Symfony\Component\Process\Process;
 
@@ -41,7 +42,8 @@ final class PnpmHookIsolationTest extends TestCase
         }
     }
 
-    public function testNativePnpmAuditDoesNotExecuteProjectHook(): void
+    #[DataProvider('scopesWithConflictingConfiguration')]
+    public function testNativePnpmAuditPreservesScopeAndDoesNotExecuteProjectHook(string $scope, string $only): void
     {
         if ((new ExecutableFinder())->find('pnpm') === null) {
             self::markTestSkipped('Native pnpm integration requires an installed pnpm executable.');
@@ -54,13 +56,30 @@ final class PnpmHookIsolationTest extends TestCase
         self::assertIsResource($socket);
         $address = stream_socket_get_name($socket, false);
         fclose($socket);
-        file_put_contents($directory . '/package.json', '{"name":"warden-native-fixture","dependencies":{"example":"^1.0.0"}}');
-        copy(__DIR__ . '/../../Fixtures/javascript/pnpm-lock.yaml', $directory . '/pnpm-lock.yaml');
-        file_put_contents($directory . '/.npmrc', 'registry=http://' . $address . "\n");
+        file_put_contents($directory . '/package.json', '{"name":"warden-native-fixture","dependencies":{"example":"^1.0.0"},"devDependencies":{"development":"^2.0.0"},"optionalDependencies":{"optional":"^3.0.0"}}');
+        $lock = file_get_contents(__DIR__ . '/../../Fixtures/javascript/pnpm-lock.yaml');
+        self::assertIsString($lock);
+        file_put_contents($directory . '/pnpm-lock.yaml', str_replace("packages: {}\nsnapshots: {}", <<<'YAML'
+packages:
+  example@1.0.0: {resolution: {integrity: sha512-AAAA}}
+  development@2.0.0: {resolution: {integrity: sha512-AAAA}}
+  optional@3.0.0: {resolution: {integrity: sha512-AAAA}}
+snapshots:
+  example@1.0.0: {}
+  development@2.0.0: {}
+  optional@3.0.0: {}
+YAML, $lock));
+        file_put_contents($directory . '/.npmrc', 'registry=http://' . $address . "\nonly=" . $only . "\nproduction=true\ndev=true\noptional=false\n");
+        file_put_contents($directory . '/pnpm-workspace.yaml', 'registry: http://' . $address . "\nonly: " . $only . "\nproduction: true\ndev: true\noptional: false\n");
         file_put_contents($directory . '/.pnpmfile.cjs', "require('node:fs').writeFileSync('HOOK_EXECUTED', 'unsafe'); module.exports = { hooks: {} };\n");
         file_put_contents($directory . '/registry.php', <<<'PHP'
 <?php
 header('Content-Type: application/json');
+$body = file_get_contents('php://input');
+if (($_SERVER['HTTP_CONTENT_ENCODING'] ?? '') === 'gzip') {
+    $body = gzdecode($body);
+}
+file_put_contents(__DIR__ . '/request.json', $body);
 if (str_contains($_SERVER['REQUEST_URI'], '/advisories/bulk')) {
     echo '{}';
 } else {
@@ -81,14 +100,33 @@ PHP);
                 usleep(20000);
             }
             self::assertTrue($ready, 'Local audit registry did not start.');
-            $result = (new NpmAuditService())->run(new AuditContext(timeout: 10));
+            $result = (new NpmAuditService())->run(new AuditContext(scope: $scope, timeout: 10));
             self::assertTrue($result->succeeded(), json_encode($result->errors, JSON_THROW_ON_ERROR));
+            $request = file_get_contents($directory . '/request.json');
+            self::assertIsString($request);
+            self::assertStringContainsString('"example"', $request);
+            self::assertStringContainsString('"optional"', $request);
+            if ($scope === 'production') {
+                self::assertStringNotContainsString('"development"', $request);
+            } else {
+                self::assertStringContainsString('"development"', $request);
+            }
             self::assertFileDoesNotExist($directory . '/HOOK_EXECUTED');
             self::assertDirectoryDoesNotExist($directory . '/node_modules');
         } finally {
             $server->stop();
             $this->app->setBasePath($original);
             (new Filesystem())->deleteDirectory($directory);
+        }
+    }
+
+    /** @return iterable<string, array{string, string}> */
+    public static function scopesWithConflictingConfiguration(): iterable
+    {
+        foreach (['production', 'all'] as $scope) {
+            foreach (['prod', 'dev'] as $only) {
+                yield $scope . '-' . $only => [$scope, $only];
+            }
         }
     }
 }

@@ -75,9 +75,20 @@ final class ReportComparisonService
 
         $introduced = [];
         $existing = [];
-        foreach ($head['findings'] as $finding) {
+        $matched = [];
+        // Reserve unchanged severity/disposition pairs before comparing transitions.
+        foreach ($head['findings'] as $index => $finding) {
+            foreach ($before[$finding['fingerprint']] ?? [] as $key => $previous) {
+                if ($previous['severity'] === $finding['severity'] && $previous['blocking'] === $finding['blocking']) {
+                    $matched[$index] = $previous;
+                    unset($before[$finding['fingerprint']][$key]);
+                    break;
+                }
+            }
+        }
+        foreach ($head['findings'] as $index => $finding) {
             $fingerprint = $finding['fingerprint'];
-            $previous = isset($before[$fingerprint]) ? array_shift($before[$fingerprint]) : null;
+            $previous = $matched[$index] ?? (isset($before[$fingerprint]) ? array_shift($before[$fingerprint]) : null);
             if ($previous === null || (!$previous['blocking'] && $finding['blocking'])
                 || Severity::from($finding['severity'])->weight() > Severity::from($previous['severity'])->weight()) {
                 $introduced[] = $finding;

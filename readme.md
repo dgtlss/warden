@@ -119,7 +119,7 @@ CI environment variables do not disable production checks. Use `--profile=produc
 
 Deployment checks use Laravel's configured storage, bootstrap, and environment file paths, including custom environment filenames. Findings show paths relative to the application root when possible and absolute paths for external locations. The Git tracking check inspects the configured environment file only when it is inside the application repository.
 
-Modern pnpm and text Bun lockfiles are supported alongside npm. Install the selected package manager in CI. Unsupported formats (including Yarn and binary Bun locks), missing tools and unverifiable workspace/resolver synchronization produce explicit incomplete-scan errors. See the [coverage details](docs/developer-security-workflow.md#audit-javascript-dependencies).
+Modern pnpm and text Bun lockfiles are supported alongside npm. Install the selected package manager in CI. Unsupported formats (including Yarn and binary Bun locks), missing tools and unverifiable workspace/resolver synchronization produce explicit incomplete-scan errors. Bun registry/configuration uncertainty and production locks with duplicate package names also return incomplete coverage. See the [coverage details](docs/developer-security-workflow.md#audit-javascript-dependencies).
 
 ### Source security model
 

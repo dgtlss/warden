@@ -208,7 +208,7 @@ PHP);
 <?php
 namespace App\Http\Controllers;
 use Illuminate\Routing\Controllers\Middleware;
-class UserController {
+class UserController implements \Illuminate\Routing\Controllers\HasMiddleware {
     public static function middleware(): array { return [new Middleware('can:manage-users', only: ['store'])]; }
     public function store() {}
     public function update() {}
@@ -437,7 +437,7 @@ PHP);
         $this->write('app/ResourceController.php', <<<'PHP'
 <?php
 class ResourceController {
-    public function __construct() { $this->authorizeResource(User::class, 'user', ['only' => ['store']]); }
+    public function __construct() { $this->authorizeResource(User::class, 'user', ['except' => ['destroy']]); }
     public function store() {}
     public function destroy() {}
     public function export() {}
@@ -447,6 +447,255 @@ PHP);
         self::assertSame([], $result->errors);
         self::assertCount(2, $result->findings);
         self::assertSame([5, 6], array_column($result->findings, 'line'));
+    }
+
+    public function testAssignedRouteRegistrationsAreAnalyzedOnceAndLaterMutationsStayAdvisory(): void
+    {
+        config(['warden.audits.authorization.routes' => ['admin/*' => ['auth']]]);
+        $this->write('routes/web.php', <<<'PHP'
+<?php
+use Illuminate\Support\Facades\Route;
+$missing = Route::get('admin/missing', fn () => 'ok');
+$safe = Route::get('admin/safe', fn () => 'ok')->middleware('auth');
+$matched = Route::match(['GET', 'POST'], 'admin/matched', fn () => 'ok');
+$later = Route::get('admin/later', fn () => 'ok');
+$later->middleware('auth');
+$removed = Route::get('admin/removed', fn () => 'ok')->middleware('auth');
+$removed->withoutMiddleware('auth');
+PHP);
+        $result = $this->runAudit();
+        self::assertSame([], $result->errors);
+        self::assertSame([3, 5, 6, 8], array_column($result->findings, 'line'));
+        self::assertSame([true, true, false, false], array_column($result->findings, 'blocking'));
+        self::assertSame('source.laravel.authorization.route-middleware-unresolved', $result->findings[2]->id);
+    }
+
+    public function testFluentResourceFiltersOverrideRegistrationOptionsInCallOrder(): void
+    {
+        config(['warden.audits.authorization.routes' => ['admin/*' => ['auth']]]);
+        $this->write('app/UsersController.php', '<?php class UsersController {}');
+        $this->write('routes/web.php', <<<'PHP'
+<?php
+use Illuminate\Support\Facades\Route;
+$users = Route::resource('admin/users', UsersController::class, ['only' => ['index']])->only('index', 'destroy');
+Route::resource('admin/groups', UsersController::class, ['only' => ['index', 'destroy'], 'except' => ['destroy']])->except('index');
+Route::resource('admin/members', UsersController::class)->only('index')->only('destroy');
+Route::apiResource('admin/items', UsersController::class)->only('create');
+Route::apiResource('admin/options', UsersController::class, ['except' => ['show', 'store', 'update', 'destroy']])->except([]);
+PHP);
+        $result = $this->runAudit();
+        self::assertSame([], $result->errors);
+        self::assertSame([3, 3, 4, 5, 6, 7], array_column($result->findings, 'line'));
+        self::assertSame([true, true, true, true, true, true], array_column($result->findings, 'blocking'));
+    }
+
+    public function testResourceMiddlewareForAndWithoutMiddlewareForApplyOnlyToSelectedActions(): void
+    {
+        config(['warden.audits.authorization.routes' => ['admin/*' => ['auth']]]);
+        $this->write('app/UsersController.php', '<?php class UsersController {}');
+        $this->write('routes/web.php', <<<'PHP'
+<?php
+use Illuminate\Support\Facades\Route;
+Route::resource('admin/users', UsersController::class)->only('index', 'destroy')->middlewareFor('index', 'auth');
+Route::resource('admin/groups', UsersController::class)->only('index', 'destroy')->middleware('auth')->withoutMiddlewareFor(['destroy'], 'auth');
+Route::resource('admin/safe', UsersController::class)->only('index', 'destroy')->middlewareFor('index', 'auth')->middlewareFor('destroy', 'auth');
+Route::resource('admin/overridden', UsersController::class)->only('index')->middlewareFor('index', 'auth')->middlewareFor('index', 'can:manage');
+Route::resource('admin/merged', UsersController::class)->only('index', 'destroy')->middlewareFor('index', 'auth')->middleware('can:manage');
+Route::resource('admin/replaced', UsersController::class, ['only' => ['index'], 'middleware' => 'auth'])->middleware('can:manage');
+Route::resource('admin/options', UsersController::class, ['only' => ['index', 'destroy'], 'middleware' => 'auth', 'middleware_for' => ['index' => []]]);
+Route::resource('admin/excluded', UsersController::class, ['only' => ['index', 'destroy'], 'middleware' => 'auth', 'excluded_middleware_for' => ['destroy' => 'auth']]);
+PHP);
+        $result = $this->runAudit();
+        self::assertSame([], $result->errors);
+        self::assertSame([3, 4, 6, 7, 8, 9, 10], array_column($result->findings, 'line'));
+        self::assertSame([true, true, true, true, true, true, true], array_column($result->findings, 'blocking'));
+    }
+
+    public function testDynamicExclusionsCannotLeaveDeclaredProtectionVerified(): void
+    {
+        config(['warden.audits.authorization.routes' => ['admin/*' => ['auth']]]);
+        $this->write('app/UsersController.php', '<?php class UsersController {}');
+        $this->write('routes/web.php', <<<'PHP'
+<?php
+use Illuminate\Support\Facades\Route;
+Route::get('admin/users', fn () => 'ok')->middleware('auth')->withoutMiddleware($excluded);
+Route::middleware('auth')->withoutMiddleware(config('excluded'))->group(function () {
+    Route::get('admin/groups', fn () => 'ok');
+});
+Route::resource('admin/members', UsersController::class)->only('index', 'destroy')->middleware('auth')->withoutMiddlewareFor('destroy', $excluded);
+Route::resource('admin/items', UsersController::class, ['only' => ['index'], 'middleware' => 'auth', 'excluded_middleware' => $excluded]);
+Route::get('admin/safe', fn () => 'ok')->middleware('auth')->middleware(config('additional'));
+PHP);
+        $result = (new \Dgtlss\Warden\Services\RulePolicy())->apply([$this->runAudit()])[0];
+        self::assertSame([], $result->errors);
+        self::assertSame([3, 5, 7, 8], array_column($result->findings, 'line'));
+        foreach ($result->findings as $finding) {
+            self::assertSame('source.laravel.authorization.route-middleware-unresolved', $finding->id);
+            self::assertFalse($finding->blocking);
+        }
+    }
+
+    public function testStaticControllerMiddlewareRequiresAnInheritedOrDirectHasMiddlewareContract(): void
+    {
+        config(['warden.audits.authorization.routes' => ['admin/*' => ['auth']], 'warden.audits.authorization.sensitive_actions' => []]);
+        $this->write('app/Controllers.php', <<<'PHP'
+<?php
+use Illuminate\Routing\Controllers\HasMiddleware;
+interface AppMiddleware extends HasMiddleware {}
+interface InheritedMiddleware extends AppMiddleware {}
+class BareController {
+    public static function middleware(): array { return ['auth']; }
+}
+class ContractController implements InheritedMiddleware {
+    public static function middleware(): array { return ['auth']; }
+}
+class ChildController extends ContractController {}
+class LegacyBaseController {
+    public function __construct() { $this->middleware('auth'); }
+}
+class StaticController extends LegacyBaseController implements HasMiddleware {
+    public static function middleware(): array { return []; }
+}
+PHP);
+        $this->write('routes/web.php', <<<'PHP'
+<?php
+use Illuminate\Support\Facades\Route;
+Route::get('admin/bare', [BareController::class, 'index']);
+Route::get('admin/contract', [ContractController::class, 'index']);
+Route::get('admin/inherited', [ChildController::class, 'index']);
+Route::get('admin/static', [StaticController::class, 'index']);
+PHP);
+        $result = $this->runAudit();
+        self::assertSame([], $result->errors);
+        self::assertSame([3, 6], array_column($result->findings, 'line'));
+        self::assertSame([true, true], array_column($result->findings, 'blocking'));
+    }
+
+    public function testComputedStaticControllerEntriesAndFiltersRemainAdvisoryPerAction(): void
+    {
+        config(['warden.audits.authorization.routes' => ['admin/*' => ['auth']], 'warden.audits.authorization.sensitive_actions' => []]);
+        $this->write('app/Controllers.php', <<<'PHP'
+<?php
+use Illuminate\Routing\Controllers\HasMiddleware;
+use Illuminate\Routing\Controllers\Middleware;
+class ComputedController implements HasMiddleware {
+    public static function middleware(): array { return [config('auth.middleware')]; }
+}
+class MixedController implements HasMiddleware {
+    public static function middleware(): array { return ['throttle:60', ...config('auth.middleware')]; }
+}
+class FilteredController implements HasMiddleware {
+    public static function middleware(): array { return [new Middleware('auth', only: config('actions'))]; }
+}
+class ExceptController implements HasMiddleware {
+    public static function middleware(): array { return [new Middleware('auth', except: config('actions'))]; }
+}
+class KnownController implements HasMiddleware {
+    public static function middleware(): array { return [new Middleware('auth', only: ['index'])]; }
+}
+PHP);
+        $this->write('routes/web.php', <<<'PHP'
+<?php
+use Illuminate\Support\Facades\Route;
+Route::get('admin/computed', [ComputedController::class, 'index']);
+Route::get('admin/mixed', [MixedController::class, 'index']);
+Route::get('admin/filtered', [FilteredController::class, 'index']);
+Route::get('admin/except', [ExceptController::class, 'index']);
+Route::get('admin/known', [KnownController::class, 'show']);
+Route::get('admin/safe', [KnownController::class, 'index']);
+PHP);
+        $result = (new \Dgtlss\Warden\Services\RulePolicy())->apply([$this->runAudit()])[0];
+        self::assertSame([], $result->errors);
+        self::assertSame([3, 4, 5, 6, 7], array_column($result->findings, 'line'));
+        self::assertSame([false, false, false, false, true], array_column($result->findings, 'blocking'));
+        foreach (array_slice($result->findings, 0, 4) as $finding) {
+            self::assertSame('source.laravel.authorization.route-middleware-unresolved', $finding->id);
+        }
+    }
+
+    public function testAuthorizeResourceSuppliesEffectiveMiddlewareAndLaravelOptions(): void
+    {
+        config(['warden.audits.authorization.routes' => [
+            'users' => ['can:viewAny,App\\Models\\User'],
+            'users/{user}' => ['can:view,user'],
+            'users/{user}/edit' => ['can:update,user'],
+            'create' => ['can:create,App\\Models\\User'],
+            'delete' => ['can:delete,user'],
+            'except' => ['can:delete,user'],
+            'only' => ['can:delete,user'],
+        ], 'warden.audits.authorization.sensitive_actions' => []]);
+        $this->write('app/Controllers.php', <<<'PHP'
+<?php
+use App\Models\User;
+use Illuminate\Foundation\Auth\Access\AuthorizesRequests;
+class UsersController extends \Illuminate\Routing\Controller {
+    use AuthorizesRequests;
+    public function __construct() { $this->authorizeResource(User::class, 'user'); }
+}
+class ExceptController extends \Illuminate\Routing\Controller {
+    use AuthorizesRequests;
+    public function __construct() { $this->authorizeResource(User::class, 'user', ['except' => ['destroy']]); }
+}
+class OnlyController extends \Illuminate\Routing\Controller {
+    use AuthorizesRequests;
+    public function __construct() { $this->authorizeResource(User::class, 'user', ['only' => ['store']]); }
+}
+PHP);
+        $this->write('routes/web.php', <<<'PHP'
+<?php
+use Illuminate\Support\Facades\Route;
+Route::resource('users', UsersController::class)->only('index', 'show', 'edit');
+Route::post('create', [UsersController::class, 'store']);
+Route::delete('delete', [UsersController::class, 'destroy'])->withoutMiddleware('can:delete,user');
+Route::delete('except', [ExceptController::class, 'destroy']);
+Route::delete('only', [OnlyController::class, 'destroy']);
+PHP);
+        $result = $this->runAudit();
+        self::assertSame([], $result->errors);
+        self::assertSame([5, 6], array_column($result->findings, 'line'));
+        self::assertSame([true, true], array_column($result->findings, 'blocking'));
+    }
+
+    public function testAuthorizeResourceRespectsInheritedLiteralOverridesAndFlagsDynamicOverrides(): void
+    {
+        config(['warden.audits.authorization.routes' => [
+            'custom' => ['can:remove,App\\Models\\User'],
+            'default' => ['can:delete,user'],
+            'dynamic' => ['can:delete,user'],
+            'methods' => ['can:delete,user'],
+        ], 'warden.audits.authorization.sensitive_actions' => []]);
+        $this->write('app/Controllers.php', <<<'PHP'
+<?php
+use App\Models\User;
+use Illuminate\Foundation\Auth\Access\AuthorizesRequests;
+class BaseController extends \Illuminate\Routing\Controller {
+    use AuthorizesRequests;
+    public function __construct() { $this->authorizeResource(User::class); }
+}
+class OverrideController extends BaseController {
+    protected function resourceAbilityMap() { return ['destroy' => 'remove']; }
+    protected function resourceMethodsWithoutModels() { return ['destroy']; }
+}
+class InheritedController extends OverrideController {}
+class DynamicController extends BaseController {
+    protected function resourceAbilityMap() { return config('abilities'); }
+}
+class MethodsController extends BaseController {
+    protected function resourceMethodsWithoutModels() { return config('methods'); }
+}
+PHP);
+        $this->write('routes/web.php', <<<'PHP'
+<?php
+use Illuminate\Support\Facades\Route;
+Route::delete('custom', [InheritedController::class, 'destroy']);
+Route::delete('default', [OverrideController::class, 'destroy']);
+Route::delete('dynamic', [DynamicController::class, 'destroy']);
+Route::delete('methods', [MethodsController::class, 'destroy']);
+PHP);
+        $result = $this->runAudit();
+        self::assertSame([], $result->errors);
+        self::assertSame([4, 5, 6], array_column($result->findings, 'line'));
+        self::assertSame([true, false, false], array_column($result->findings, 'blocking'));
     }
 
     private function runAudit(): AuditResult

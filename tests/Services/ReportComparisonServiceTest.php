@@ -66,13 +66,29 @@ final class ReportComparisonServiceTest extends TestCase
     {
         $blocking = $this->finding('same');
         $advisory = $blocking->withBlocking(false);
-        $current = $this->report([$blocking, $advisory]);
         $service = new ReportComparisonService();
-        $comparison = $service->compare($this->data($this->report([$blocking])), $current);
-        $gated = $service->applyGate($current, $comparison);
-        self::assertSame(0, $gated->exitCode());
-        self::assertFalse($gated->failsGate($blocking));
-        self::assertSame(['introduced' => 1, 'existing' => 1, 'resolved' => 0], $comparison['summary']);
+        foreach ([[$blocking, $advisory], [$advisory, $blocking]] as $findings) {
+            $current = $this->report($findings);
+            $comparison = $service->compare($this->data($this->report([$blocking])), $current);
+            $gated = $service->applyGate($current, $comparison);
+            self::assertSame(0, $gated->exitCode());
+            self::assertFalse($gated->failsGate($blocking));
+            self::assertFalse($comparison['introduced'][0]['blocking']);
+            self::assertSame(['introduced' => 1, 'existing' => 1, 'resolved' => 0], $comparison['summary']);
+        }
+    }
+
+    public function testNewBlockerStillGatesWhenBaselineContainsOnlyAdvisory(): void
+    {
+        $blocking = $this->finding('same');
+        $advisory = $blocking->withBlocking(false);
+        $service = new ReportComparisonService();
+        foreach ([[$blocking, $advisory], [$advisory, $blocking]] as $findings) {
+            $current = $this->report($findings);
+            $comparison = $service->compare($this->data($this->report([$advisory])), $current);
+            self::assertSame(1, $service->applyGate($current, $comparison)->exitCode());
+            self::assertTrue($comparison['introduced'][0]['blocking']);
+        }
     }
 
     public function testGateKeepsTheIntroducedOccurrenceWithItsOwnEvidence(): void

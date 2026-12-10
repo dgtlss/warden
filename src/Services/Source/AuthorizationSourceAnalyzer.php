@@ -18,6 +18,9 @@ final class AuthorizationSourceAnalyzer
     /** @var array<string, array{node: Node\Stmt\Class_, path: string}> */
     private array $classes = [];
 
+    /** @var array<string, Node\Stmt\Interface_> */
+    private array $interfaces = [];
+
     /** @var list<Finding> */
     private array $findings = [];
 
@@ -48,6 +51,7 @@ final class AuthorizationSourceAnalyzer
     public function analyze(array $sources, array $requirements, array $sensitiveActions, array $sensitiveControllers, callable $timedOut): array
     {
         $this->classes = [];
+        $this->interfaces = [];
         $this->findings = [];
         $this->actionMiddleware = [];
         $this->actionAuthorizationRemoved = [];
@@ -57,6 +61,11 @@ final class AuthorizationSourceAnalyzer
         foreach ($sources as $path => $nodes) {
             if ($this->expired($timedOut)) {
                 return ['findings' => $this->findings, 'timed_out' => true];
+            }
+            foreach ($finder->findInstanceOf($nodes, Node\Stmt\Interface_::class) as $interface) {
+                if (isset($interface->namespacedName)) {
+                    $this->interfaces[$interface->namespacedName->toString()] = $interface;
+                }
             }
             foreach ($finder->findInstanceOf($nodes, Node\Stmt\Class_::class) as $class) {
                 if (isset($class->namespacedName)) {
@@ -84,8 +93,8 @@ final class AuthorizationSourceAnalyzer
                 }
                 $routes = $this->actionMiddleware[$name . '@' . $action] ?? [];
                 $controllerAuthorized = $routes === [] ? $this->controllerAuthorized($name, $action)
-                    : (!($this->actionAuthorizationRemoved[$name . '@' . $action] ?? false) && $this->constructorAuthorized($name, $action));
-                if (!$this->authorized($method, $action) && !$controllerAuthorized
+                    : (!($this->actionAuthorizationRemoved[$name . '@' . $action] ?? false) && $this->constructorAuthorized($name));
+                if (!$this->authorized($method) && !$controllerAuthorized
                     && !$this->formRequestAuthorized($method)) {
                     if ($routes !== [] && array_filter($routes, fn (array $middleware): bool => !$this->hasAuthorizationMiddleware($middleware)) === []) {
                         continue;
@@ -113,32 +122,79 @@ final class AuthorizationSourceAnalyzer
      * @param list<string> $removed
      * @param array<string, list<string>> $requirements
      */
-    private function routes(Node|array|null $nodes, string $path, ?string $prefix, array $middleware, array $removed, bool $uncertain, array $requirements): void
+    private function routes(Node|array|null $nodes, string $path, ?string $prefix, array $middleware, array $removed, bool $uncertain, array $requirements, bool $unknownRemoved = false): void
     {
         if ($nodes === null || $this->expired($this->deadline)) {
             return;
         }
         if (is_array($nodes)) {
-            foreach ($nodes as $node) {
-                $this->routes($node, $path, $prefix, $middleware, $removed, $uncertain, $requirements);
+            foreach ($nodes as $index => $node) {
+                $mutated = false;
+                if ($node instanceof Node\Stmt\Expression && $node->expr instanceof Node\Expr\Assign
+                    && $node->expr->var instanceof Node\Expr\Variable && is_string($node->expr->var->name)
+                    && $this->routeChain($node->expr->expr) !== []) {
+                    $variable = $node->expr->var->name;
+                    $mutated = (new NodeFinder())->findFirst(array_slice($nodes, $index + 1), function (Node $call) use ($variable): bool {
+                        if (!$call instanceof Node\Expr\MethodCall || $call->isFirstClassCallable()
+                            || !in_array(strtolower($this->name($call->name)), ['middleware', 'withoutmiddleware', 'can', 'only', 'except', 'middlewarefor', 'withoutmiddlewarefor'], true)) {
+                            return false;
+                        }
+                        $receiver = $call->var;
+                        while ($receiver instanceof Node\Expr\MethodCall) {
+                            $receiver = $receiver->var;
+                        }
+                        return $receiver instanceof Node\Expr\Variable && $receiver->name === $variable;
+                    }) instanceof Node;
+                }
+                $this->routes($node, $path, $prefix, $middleware, $removed, $uncertain || $mutated, $requirements, $unknownRemoved || $mutated);
             }
             return;
         }
         if ($nodes instanceof Node\Stmt\Expression) {
-            $chain = $this->routeChain($nodes->expr);
+            $expression = $nodes->expr;
+            while ($expression instanceof Node\Expr\Assign) {
+                $expression = $expression->expr;
+            }
+            $chain = $this->routeChain($expression);
             if ($chain !== []) {
                 $route = null;
                 $only = null;
                 $except = [];
+                $resourceOffset = null;
+                $middlewareFor = [];
+                $withoutFor = [];
                 foreach ($chain as $call) {
                     $name = strtolower($this->name($call->name));
                     if ($name === 'middleware' || $name === 'withoutmiddleware') {
                         $values = $this->strings($this->argument($call, 0, 'middleware'));
-                        $uncertain = $uncertain || $values === null;
                         if ($name === 'middleware') {
+                            $uncertain = $uncertain || $values === null;
+                            if ($resourceOffset !== null) {
+                                $middleware = array_slice($middleware, 0, $resourceOffset);
+                                foreach ($middlewareFor as &$actionValues) {
+                                    $actionValues = $values === null || $actionValues === null ? null : [...$actionValues, ...$values];
+                                }
+                                unset($actionValues);
+                            }
                             $middleware = [...$middleware, ...($values ?? [])];
                         } else {
+                            $unknownRemoved = $unknownRemoved || $values === null;
                             $removed = [...$removed, ...($values ?? [])];
+                        }
+                    } elseif ($name === 'middlewarefor' || $name === 'withoutmiddlewarefor') {
+                        $methods = $this->strings($this->argument($call, 0, 'methods'));
+                        $values = $this->strings($this->argument($call, 1, 'middleware'));
+                        if ($methods === null) {
+                            $uncertain = true;
+                            $unknownRemoved = $unknownRemoved || $name === 'withoutmiddlewarefor';
+                        } else {
+                            foreach ($methods as $method) {
+                                if ($name === 'middlewarefor') {
+                                    $middlewareFor[$method] = $values === null ? null : [...array_slice($middleware, $resourceOffset ?? 0), ...$values];
+                                } else {
+                                    $withoutFor[$method] = $values;
+                                }
+                            }
                         }
                     } elseif ($name === 'can') {
                         $value = $this->canMiddleware($this->argument($call, 0, 'ability'), $this->argument($call, 1, 'models'));
@@ -169,7 +225,7 @@ final class AuthorizationSourceAnalyzer
                         }
                         if ($group instanceof Node\Expr\Closure || $group instanceof Node\Expr\ArrowFunction) {
                             $body = $group instanceof Node\Expr\Closure ? $group->stmts : new Node\Stmt\Expression($group->expr);
-                            $this->routes($body, $path, $prefix, $middleware, $removed, $uncertain, $requirements);
+                            $this->routes($body, $path, $prefix, $middleware, $removed, $uncertain, $requirements, $unknownRemoved);
                         } elseif ($requirements !== []) {
                             $this->add('route-middleware-unresolved', 'Protected route middleware could not be resolved',
                                 'A route group uses a dynamic callback or external route file. Configured protection requirements cannot be verified statically.',
@@ -178,10 +234,63 @@ final class AuthorizationSourceAnalyzer
                         return;
                     } elseif (in_array($name, ['get', 'post', 'put', 'patch', 'delete', 'options', 'any', 'match', 'resource', 'apiresource', 'resources', 'apiresources'], true)) {
                         $route = $call;
+                        if (in_array($name, ['resource', 'apiresource', 'resources', 'apiresources'], true)) {
+                            $resourceOffset = count($middleware);
+                            $only = str_starts_with($name, 'api') ? ['index', 'show', 'store', 'update', 'destroy'] : null;
+                            $explicitOnly = false;
+                            $options = $this->argument($call, in_array($name, ['resources', 'apiresources'], true) ? 1 : 2, 'options');
+                            if ($options instanceof Node\Expr\Array_) {
+                                foreach ($options->items as $item) {
+                                    $key = $this->literal($item->key);
+                                    $values = $this->strings($item->value);
+                                    if ($item->unpack) {
+                                        $uncertain = true;
+                                        $unknownRemoved = true;
+                                    } elseif ($key === 'only') {
+                                        $explicitOnly = true;
+                                        $only = $values;
+                                        $uncertain = $uncertain || $values === null;
+                                    } elseif ($key === 'except') {
+                                        $except = $values ?? [];
+                                        $uncertain = $uncertain || $values === null;
+                                    } elseif ($key === 'middleware') {
+                                        array_push($middleware, ...($values ?? []));
+                                        $uncertain = $uncertain || $values === null;
+                                    } elseif ($key === 'excluded_middleware') {
+                                        array_push($removed, ...($values ?? []));
+                                        $unknownRemoved = $unknownRemoved || $values === null;
+                                    } elseif (in_array($key, ['middleware_for', 'excluded_middleware_for'], true) && $item->value instanceof Node\Expr\Array_) {
+                                        foreach ($item->value->items as $actionItem) {
+                                            $actionName = $this->literal($actionItem->key);
+                                            if ($actionItem->unpack || $actionName === null) {
+                                                $uncertain = true;
+                                                $unknownRemoved = true;
+                                            } elseif ($key === 'middleware_for') {
+                                                $middlewareFor[$actionName] = $this->strings($actionItem->value);
+                                            } else {
+                                                $withoutFor[$actionName] = $this->strings($actionItem->value);
+                                            }
+                                        }
+                                    } else {
+                                        $uncertain = true;
+                                        $unknownRemoved = $unknownRemoved || $key === null || in_array($key, ['middleware_for', 'excluded_middleware_for'], true);
+                                    }
+                                }
+                            } elseif ($options instanceof Node) {
+                                $uncertain = true;
+                                $unknownRemoved = true;
+                            }
+                            if (str_starts_with($name, 'api') && !$explicitOnly && $only !== null) {
+                                $only = array_values(array_diff($only, $except));
+                            }
+                        }
                     } elseif ($name === 'only') {
                         $only = $this->stringArguments($call);
+                        $uncertain = $uncertain || $only === null;
                     } elseif ($name === 'except') {
-                        $except = $this->stringArguments($call) ?? [];
+                        $values = $this->stringArguments($call);
+                        $except = $values ?? [];
+                        $uncertain = $uncertain || $values === null;
                     }
                 }
                 if ($route !== null) {
@@ -190,27 +299,6 @@ final class AuthorizationSourceAnalyzer
                     $action = $this->argument($route, $name === 'match' ? 2 : 1, in_array($name, ['resource', 'apiresource'], true) ? 'controller' : 'action');
                     if (in_array($name, ['resource', 'apiresource', 'resources', 'apiresources'], true)) {
                         $plural = in_array($name, ['resources', 'apiresources'], true);
-                        $options = $this->argument($route, $plural ? 1 : 2, 'options');
-                        if ($options instanceof Node\Expr\Array_) {
-                            foreach ($options->items as $item) {
-                                $key = $this->literal($item->key);
-                                $values = $this->strings($item->value);
-                                $uncertain = $uncertain || $values === null;
-                                if ($key === 'only') {
-                                    $only = $values;
-                                } elseif ($key === 'except') {
-                                    $except = $values ?? [];
-                                } elseif ($key === 'middleware') {
-                                    array_push($middleware, ...($values ?? []));
-                                } elseif ($key === 'withoutMiddleware') {
-                                    array_push($removed, ...($values ?? []));
-                                } else {
-                                    $uncertain = true;
-                                }
-                            }
-                        } elseif ($options instanceof \PhpParser\Node) {
-                            $uncertain = true;
-                        }
                         $registrations = [[$uri, $action]];
                         if ($plural) {
                             $registrations = [];
@@ -226,12 +314,12 @@ final class AuthorizationSourceAnalyzer
                             }
                         }
                         foreach ($registrations as [$resource, $controller]) {
-                            $this->resourceRoutes($path, $route, $resource, $controller, str_starts_with($name, 'api'),
-                                $only, $except, $prefix, $middleware, $removed, $uncertain, $requirements);
+                            $this->resourceRoutes($path, $route, $resource, $controller,
+                                $only, $except, $prefix, $middleware, $removed, $uncertain, $requirements, $unknownRemoved, $resourceOffset ?? 0, $middlewareFor, $withoutFor);
                         }
                     } else {
                         [$class, $method] = $this->controllerAction($action);
-                        $this->route($path, $route, $uri === null || $prefix === null ? null : trim($prefix . '/' . $uri, '/'), $middleware, $removed, $uncertain, $class, $method, $requirements);
+                        $this->route($path, $route, $uri === null || $prefix === null ? null : trim($prefix . '/' . $uri, '/'), $middleware, $removed, $uncertain, $class, $method, $requirements, $unknownRemoved);
                     }
                 }
                 return;
@@ -240,7 +328,7 @@ final class AuthorizationSourceAnalyzer
         foreach ($nodes->getSubNodeNames() as $key) {
             $value = $nodes->$key;
             if ($value instanceof Node || is_array($value)) {
-                $this->routes($value, $path, $prefix, $middleware, $removed, $uncertain, $requirements);
+                $this->routes($value, $path, $prefix, $middleware, $removed, $uncertain, $requirements, $unknownRemoved);
             }
         }
     }
@@ -251,9 +339,11 @@ final class AuthorizationSourceAnalyzer
      * @param list<string> $middleware
      * @param list<string> $removed
      * @param array<string, list<string>> $requirements
+     * @param array<string, list<string>|null> $middlewareFor
+     * @param array<string, list<string>|null> $withoutFor
      */
-    private function resourceRoutes(string $path, Node $node, ?string $resource, ?Node $controller, bool $api, ?array $only,
-        array $except, ?string $prefix, array $middleware, array $removed, bool $uncertain, array $requirements): void
+    private function resourceRoutes(string $path, Node $node, ?string $resource, ?Node $controller, ?array $only,
+        array $except, ?string $prefix, array $middleware, array $removed, bool $uncertain, array $requirements, bool $unknownRemoved, int $resourceOffset, array $middlewareFor, array $withoutFor): void
     {
         $segments = $resource === null ? [] : explode('.', $resource);
         $parts = [];
@@ -268,11 +358,16 @@ final class AuthorizationSourceAnalyzer
         $actions = ['index' => '', 'create' => '/create', 'store' => '', 'show' => '/{' . $parameter . '}',
             'edit' => '/{' . $parameter . '}/edit', 'update' => '/{' . $parameter . '}', 'destroy' => '/{' . $parameter . '}'];
         foreach ($actions as $method => $suffix) {
-            if (($api && in_array($method, ['create', 'edit'], true)) || ($only !== null && !in_array($method, $only, true)) || in_array($method, $except, true)) {
+            if (($only !== null && !in_array($method, $only, true)) || in_array($method, $except, true)) {
                 continue;
             }
+            $actionMiddleware = array_key_exists($method, $middlewareFor)
+                ? [...array_slice($middleware, 0, $resourceOffset), ...($middlewareFor[$method] ?? [])] : $middleware;
             $this->route($path, $node, $uri === null || $prefix === null ? null : trim($prefix . '/' . $uri . $suffix, '/'),
-                $middleware, $removed, $uncertain, $this->className($controller), $method, $requirements);
+                $actionMiddleware, [...$removed, ...($withoutFor[$method] ?? [])],
+                $uncertain || (array_key_exists($method, $middlewareFor) && $middlewareFor[$method] === null),
+                $this->className($controller), $method, $requirements,
+                $unknownRemoved || (array_key_exists($method, $withoutFor) && $withoutFor[$method] === null));
         }
     }
 
@@ -315,17 +410,19 @@ final class AuthorizationSourceAnalyzer
      *  @param list<string> $removed
      *  @param array<string, list<string>> $requirements
      */
-    private function route(string $path, Node $node, ?string $uri, array $middleware, array $removed, bool $uncertain, ?string $class, ?string $method, array $requirements): void
+    private function route(string $path, Node $node, ?string $uri, array $middleware, array $removed, bool $uncertain, ?string $class, ?string $method, array $requirements, bool $unknownRemoved = false): void
     {
         if ($class !== null && $method !== null) {
-            $middleware = [...$middleware, ...$this->controllerMiddleware($class, $method)];
-            $uncertain = $uncertain || $this->controllerMiddlewareUncertain($class);
+            $controller = $this->controllerMiddleware($class, $method);
+            $middleware = [...$middleware, ...$controller['middleware']];
+            $uncertain = $uncertain || $controller['uncertain'];
         }
-        $middleware = array_values(array_filter($middleware, fn (string $value): bool => !$this->containsMiddleware($removed, $value)));
+        $middleware = $unknownRemoved ? [] : array_values(array_filter($middleware, fn (string $value): bool => !$this->containsMiddleware($removed, $value)));
+        $uncertain = $uncertain || $unknownRemoved;
         if ($class !== null && $method !== null) {
             $this->actionMiddleware[$class . '@' . $method][] = $middleware;
             $this->actionAuthorizationRemoved[$class . '@' . $method] = ($this->actionAuthorizationRemoved[$class . '@' . $method] ?? false)
-                || $this->hasAuthorizationMiddleware($removed) || in_array('can', $removed, true);
+                || $unknownRemoved || $this->hasAuthorizationMiddleware($removed) || in_array('can', $removed, true);
         }
         if ($requirements === []) {
             return;
@@ -366,90 +463,235 @@ final class AuthorizationSourceAnalyzer
         return [];
     }
 
-    /** @return list<string> */
-    private function controllerMiddleware(string $name, string $action, int $depth = 0, ?string $inheritedMethod = null): array
+    /** @return array{middleware: list<string>, uncertain: bool} */
+    private function controllerMiddleware(string $name, string $action, int $depth = 0, ?string $inheritedMethod = null, ?string $controllerName = null): array
     {
         if ($depth > 20 || !isset($this->classes[$name])) {
-            return [];
+            return ['middleware' => [], 'uncertain' => $name !== \Illuminate\Routing\Controller::class];
         }
+        $controllerName ??= $name;
         $class = $this->classes[$name]['node'];
-        $middleware = [];
-        foreach ($inheritedMethod === null ? ['__construct', 'middleware'] : [$inheritedMethod] as $methodName) {
-            $method = $class->getMethod($methodName);
-            if ($class->extends !== null && ($method === null || $this->callsParent($method, $methodName))) {
-                $middleware = [...$middleware, ...$this->controllerMiddleware($class->extends->toString(), $action, $depth + 1, $methodName)];
-            }
-            if ($method === null) {
-                continue;
-            }
-            foreach ((new NodeFinder())->find($method->stmts ?? [], static fn (Node $node): bool => $node instanceof Node\Stmt\Expression || $node instanceof Node\Stmt\Return_) as $statement) {
-                if ($statement instanceof Node\Stmt\Return_ && $statement->expr instanceof Node\Expr\Array_) {
-                    foreach ($statement->expr->items as $item) {
-                        if ($item->value instanceof Node\Expr\New_ && $this->name($item->value->class) === \Illuminate\Routing\Controllers\Middleware::class) {
-                            $only = $this->strings($this->argument($item->value, 1, 'only'));
-                            $except = $this->strings($this->argument($item->value, 2, 'except')) ?? [];
-                            if (($only === null || in_array($action, $only, true)) && !in_array($action, $except, true)) {
-                                $middleware = [...$middleware, ...($this->strings($this->argument($item->value, 0, 'middleware')) ?? [])];
-                            }
-                        } else {
-                            $middleware = [...$middleware, ...($this->strings($item->value) ?? [])];
-                        }
+        $methodName = $inheritedMethod ?? ($this->implementsInterface($name, \Illuminate\Routing\Controllers\HasMiddleware::class) ? 'middleware' : '__construct');
+        $method = $class->getMethod($methodName);
+        $result = ['middleware' => [], 'uncertain' => false];
+        if ($class->extends !== null && ($method === null || $this->callsParent($method, $methodName))) {
+            $result = $this->controllerMiddleware($class->extends->toString(), $action, $depth + 1, $methodName, $controllerName);
+        }
+        if ($method === null) {
+            return $result;
+        }
+        foreach ((new NodeFinder())->find($method->stmts ?? [], static fn (Node $node): bool => $node instanceof Node\Stmt\Expression || $node instanceof Node\Stmt\Return_) as $statement) {
+            if ($statement instanceof Node\Stmt\Return_ && $methodName === 'middleware') {
+                if (!$statement->expr instanceof Node\Expr\Array_) {
+                    $result['uncertain'] = true;
+                    continue;
+                }
+                foreach ($statement->expr->items as $item) {
+                    $value = $item->value;
+                    $applies = true;
+                    if ($item->unpack) {
+                        $result['uncertain'] = true;
+                        continue;
                     }
-                } elseif ($statement instanceof Node\Stmt\Expression) {
-                    $call = $statement->expr;
-                    $only = null;
-                    $except = [];
-                    while ($call instanceof Node\Expr\MethodCall) {
+                    if ($value instanceof Node\Expr\New_ && $this->name($value->class) === \Illuminate\Routing\Controllers\Middleware::class) {
+                        $applies = $this->middlewareApplies($action, $this->middlewareFilter($this->argument($value, 1, 'only')), $this->middlewareFilter($this->argument($value, 2, 'except')));
+                        $value = $this->argument($value, 0, 'middleware');
+                    }
+                    if ($applies === false) {
+                        continue;
+                    }
+                    $values = $this->strings($value);
+                    $result['uncertain'] = $result['uncertain'] || $applies === null || $values === null;
+                    if ($applies === true) {
+                        array_push($result['middleware'], ...($values ?? []));
+                    }
+                }
+            } elseif ($statement instanceof Node\Stmt\Expression && $methodName === '__construct') {
+                $call = $statement->expr;
+                $setters = [];
+                while ($call instanceof Node\Expr\MethodCall && !$call->isFirstClassCallable()) {
+                    if ($this->isThis($call->var)) {
                         $operation = $this->name($call->name);
-                        if ($operation === 'only') {
-                            $only = $this->strings($this->argument($call, 0, 'methods'));
-                        } elseif ($operation === 'except') {
-                            $except = $this->strings($this->argument($call, 0, 'methods')) ?? [];
-                        } elseif ($operation === 'middleware' && $this->isThis($call->var)
-                            && ($only === null || in_array($action, $only, true)) && !in_array($action, $except, true)) {
-                            $middleware = [...$middleware, ...($this->strings($this->argument($call, 0, 'middleware')) ?? [])];
+                        if ($operation === 'authorizeResource') {
+                            $resource = $this->resourceAuthorization($controllerName, $action, $call);
+                            array_push($result['middleware'], ...$resource['middleware']);
+                            $result['uncertain'] = $result['uncertain'] || $resource['uncertain'];
+                        } elseif ($operation === 'middleware') {
+                            $only = null;
+                            $except = null;
+                            $options = $this->argument($call, 1, 'options');
+                            if ($options instanceof Node\Expr\Array_) {
+                                foreach ($options->items as $item) {
+                                    if ($item->unpack || $this->literal($item->key) === null) {
+                                        $only = false;
+                                        $except = false;
+                                    } elseif ($this->literal($item->key) === 'only') {
+                                        $only = $this->middlewareFilter($item->value);
+                                    } elseif ($this->literal($item->key) === 'except') {
+                                        $except = $this->middlewareFilter($item->value);
+                                    }
+                                }
+                            } elseif ($options instanceof Node) {
+                                $only = false;
+                                $except = false;
+                            }
+                            foreach (array_reverse($setters) as $setter) {
+                                if ($this->name($setter->name) === 'only') {
+                                    $only = $this->stringArguments($setter) ?? false;
+                                } elseif ($this->name($setter->name) === 'except') {
+                                    $except = $this->stringArguments($setter) ?? false;
+                                }
+                            }
+                            $applies = $this->middlewareApplies($action, $only, $except);
+                            if ($applies !== false) {
+                                $values = $this->strings($this->argument($call, 0, 'middleware'));
+                                $result['uncertain'] = $result['uncertain'] || $applies === null || $values === null;
+                                if ($applies === true) {
+                                    array_push($result['middleware'], ...($values ?? []));
+                                }
+                            }
                         }
-                        $call = $call->var;
+                        break;
                     }
+                    $setters[] = $call;
+                    $call = $call->var;
                 }
             }
         }
-        return $middleware;
+        return $result;
     }
 
-    private function controllerMiddlewareUncertain(string $name, int $depth = 0): bool
+    /** @return list<string>|false|null */
+    private function middlewareFilter(?Node $node): array|false|null
     {
-        if ($depth > 20) {
+        if (!$node instanceof Node || ($node instanceof Node\Expr\ConstFetch && strtolower($node->name->toString()) === 'null')) {
+            return null;
+        }
+        return $this->strings($node) ?? false;
+    }
+
+    /**
+     * @param list<string>|false|null $only
+     * @param list<string>|false|null $except
+     */
+    private function middlewareApplies(string $action, array|false|null $only, array|false|null $except): ?bool
+    {
+        if ((is_array($only) && !in_array($action, $only, true)) || (is_array($except) && in_array($action, $except, true))) {
+            return false;
+        }
+        return $only === false || $except === false ? null : true;
+    }
+
+    private function implementsInterface(string $name, string $interface, int $depth = 0): bool
+    {
+        if ($name === $interface) {
             return true;
         }
-        $class = $this->classes[$name]['node'] ?? null;
-        if ($class === null) {
-            return !in_array($name, [\Illuminate\Routing\Controller::class, \Illuminate\Foundation\Auth\Access\AuthorizesRequests::class], true);
+        if ($depth > 20) {
+            return false;
         }
-        foreach (['__construct', 'middleware'] as $methodName) {
-            $method = $class->getMethod($methodName);
-            if ($method === null) {
-                continue;
+        $class = $this->classes[$name]['node'] ?? null;
+        $parents = $class === null ? ($this->interfaces[$name]->extends ?? []) : [...$class->implements, ...($class->extends === null ? [] : [$class->extends])];
+        foreach ($parents as $parent) {
+            if ($this->implementsInterface($parent->toString(), $interface, $depth + 1)) {
+                return true;
             }
-            foreach ((new NodeFinder())->findInstanceOf($method->stmts ?? [], Node\Expr\MethodCall::class) as $call) {
-                if ($this->isThis($call->var) && $this->name($call->name) === 'middleware' && $this->strings($this->argument($call, 0, 'middleware')) === null) {
-                    return true;
+        }
+        return false;
+    }
+
+    /** @return array{middleware: list<string>, uncertain: bool} */
+    private function resourceAuthorization(string $class, string $action, Node\Expr\MethodCall $call): array
+    {
+        $unresolved = ['middleware' => [], 'uncertain' => true];
+        $model = $this->className($this->argument($call, 0, 'model'));
+        $parameterNode = $this->argument($call, 1, 'parameter');
+        $parameter = $this->literal($parameterNode);
+        if ($model === null || ($parameter === null && $parameterNode instanceof Node && (!$parameterNode instanceof Node\Expr\ConstFetch || strtolower($parameterNode->name->toString()) !== 'null'))) {
+            return $unresolved;
+        }
+        $parameter = $parameter ?: Str::snake(class_basename($model));
+        $map = ['index' => 'viewAny', 'show' => 'view', 'create' => 'create', 'store' => 'create', 'edit' => 'update', 'update' => 'update', 'destroy' => 'delete'];
+        $withoutModels = ['index', 'create', 'store'];
+        for ($depth = 0, $name = $class, $seen = []; $depth < 20 && isset($this->classes[$name]); $depth++) {
+            $node = $this->classes[$name]['node'];
+            if ($node->getMethod('authorizeResource') !== null) {
+                return $unresolved;
+            }
+            foreach (['resourceAbilityMap', 'resourceMethodsWithoutModels'] as $methodName) {
+                if (isset($seen[$methodName])) {
+                    continue;
                 }
-            }
-            if ($methodName === 'middleware') {
-                foreach ((new NodeFinder())->findInstanceOf($method->stmts ?? [], Node\Stmt\Return_::class) as $return) {
-                    if (!$return->expr instanceof Node\Expr\Array_) {
-                        return true;
+                $method = $node->getMethod($methodName);
+                if ($method === null) {
+                    continue;
+                }
+                $seen[$methodName] = true;
+                if (count($method->stmts ?? []) !== 1 || !$method->stmts[0] instanceof Node\Stmt\Return_ || !$method->stmts[0]->expr instanceof Node\Expr\Array_) {
+                    return $unresolved;
+                }
+                $array = $method->stmts[0]->expr;
+                if ($methodName === 'resourceMethodsWithoutModels') {
+                    $withoutModels = $this->strings($array);
+                    if ($withoutModels === null) {
+                        return $unresolved;
+                    }
+                } else {
+                    $map = [];
+                    foreach ($array->items as $item) {
+                        $key = $this->literal($item->key);
+                        $value = $this->literal($item->value);
+                        if ($item->unpack || $key === null || $value === null) {
+                            return $unresolved;
+                        }
+                        $map[$key] = $value;
                     }
                 }
             }
+            foreach ($node->getTraitUses() as $use) {
+                foreach ($use->traits as $trait) {
+                    if ($trait->toString() !== \Illuminate\Foundation\Auth\Access\AuthorizesRequests::class) {
+                        return $unresolved;
+                    }
+                }
+            }
+            if ($node->extends === null) {
+                break;
+            }
+            $name = $node->extends->toString();
+            if (!isset($this->classes[$name]) && $name !== \Illuminate\Routing\Controller::class) {
+                return $unresolved;
+            }
         }
-        return $class->extends !== null && $this->controllerMiddlewareUncertain($class->extends->toString(), $depth + 1);
+        if (!isset($map[$action])) {
+            return ['middleware' => [], 'uncertain' => false];
+        }
+        $options = $this->argument($call, 2, 'options');
+        if ($options instanceof Node && !$options instanceof Node\Expr\Array_) {
+            return $unresolved;
+        }
+        foreach ($options->items ?? [] as $item) {
+            $key = $this->literal($item->key);
+            if ($item->unpack || $key === null) {
+                return $unresolved;
+            }
+            // Laravel overwrites options['only'] with the methods for each ability.
+            if ($key === 'except') {
+                $methods = $this->strings($item->value);
+                if ($methods === null) {
+                    return $unresolved;
+                }
+                if (in_array($action, $methods, true)) {
+                    return ['middleware' => [], 'uncertain' => false];
+                }
+            }
+        }
+        return ['middleware' => ['can:' . $map[$action] . ',' . (in_array($action, $withoutModels, true) ? $model : $parameter)], 'uncertain' => false];
     }
 
     private function controllerAuthorized(string $name, string $action): bool
     {
-        return $this->hasAuthorizationMiddleware($this->controllerMiddleware($name, $action)) || $this->constructorAuthorized($name, $action);
+        return $this->hasAuthorizationMiddleware($this->controllerMiddleware($name, $action)['middleware']) || $this->constructorAuthorized($name);
     }
 
     private function callsParent(Node $node, string $method): bool
@@ -457,21 +699,21 @@ final class AuthorizationSourceAnalyzer
         return (new NodeFinder())->findFirst($node, fn (Node $call): bool => $call instanceof Node\Expr\StaticCall && strtolower($this->name($call->class)) === 'parent' && $this->name($call->name) === $method) instanceof \PhpParser\Node;
     }
 
-    private function constructorAuthorized(string $name, string $action, int $depth = 0): bool
+    private function constructorAuthorized(string $name, int $depth = 0): bool
     {
         if ($depth > 20 || !isset($this->classes[$name])) {
             return false;
         }
         $class = $this->classes[$name]['node'];
         $constructor = $class->getMethod('__construct');
-        return ($constructor !== null && $this->authorized($constructor, $action))
+        return ($constructor !== null && $this->authorized($constructor))
             || ($class->extends !== null && ($constructor === null || $this->callsParent($constructor, '__construct'))
-                && $this->constructorAuthorized($class->extends->toString(), $action, $depth + 1));
+                && $this->constructorAuthorized($class->extends->toString(), $depth + 1));
     }
 
-    private function authorized(Node $node, ?string $action = null): bool
+    private function authorized(Node $node): bool
     {
-        return (new NodeFinder())->findFirst($node, function (Node $call) use ($action): bool {
+        return (new NodeFinder())->findFirst($node, function (Node $call): bool {
             if ($call instanceof Node\Expr\CallLike && $call->isFirstClassCallable()) {
                 return false;
             }
@@ -480,24 +722,6 @@ final class AuthorizationSourceAnalyzer
                     return false;
                 }
                 $operation = $this->name($call->name);
-                if ($operation === 'authorizeResource') {
-                    if (!in_array($action, ['index', 'show', 'create', 'store', 'edit', 'update', 'destroy'], true)) {
-                        return false;
-                    }
-                    $options = $this->argument($call, 2, 'options');
-                    if ($options instanceof \PhpParser\Node && !$options instanceof Node\Expr\Array_) {
-                        return false;
-                    }
-                    foreach ($options->items ?? [] as $item) {
-                        $key = $this->literal($item->key);
-                        $methods = $this->strings($item->value);
-                        if (($key === 'only' && ($methods === null || !in_array($action, $methods, true)))
-                            || ($key === 'except' && ($methods === null || in_array($action, $methods, true)))) {
-                            return false;
-                        }
-                    }
-                    return true;
-                }
                 return in_array($operation, ['authorize', 'authorizeForUser'], true);
             }
             return $call instanceof Node\Expr\StaticCall && in_array(strtolower($this->name($call->class)), ['gate', 'illuminate\\support\\facades\\gate'], true)

@@ -110,6 +110,44 @@ final class PreflightTest extends TestCase
         self::assertSame(1, $this->runCli(['--fail-on=low'])[0]);
     }
 
+    #[DataProvider('unrestrictedPluginPatterns')]
+    public function testEquivalentUnrestrictedPluginPatternsGateByDefault(string $pattern): void
+    {
+        $this->json('composer.json', ['config' => ['allow-plugins' => [$pattern => true]]]);
+        [$exit, $report] = $this->runCli();
+        self::assertSame(1, $exit);
+        self::assertSame('high', $report['findings'][0]['severity']);
+        self::assertTrue($report['findings'][0]['gating']);
+        $this->json('composer.json', ['config' => ['allow-plugins' => ['reviewed-vendor/*' => true]]]);
+        self::assertSame(0, $this->runCli()[0]);
+    }
+
+    /** @return iterable<string, array{string}> */
+    public static function unrestrictedPluginPatterns(): iterable
+    {
+        foreach (['*', '**', '*/*', '**/**'] as $pattern) {
+            yield $pattern => [$pattern];
+        }
+    }
+
+    public function testPluginDenialRemovalAndRuleReorderingChangeTheGate(): void
+    {
+        $this->git(['init', '-q']);
+        $base = ['untrusted/*' => false, '*' => true];
+        $this->json('composer.json', ['config' => ['allow-plugins' => $base]]);
+        $this->commit();
+        [$exit, $report] = $this->runCli(['--base-ref=HEAD']);
+        self::assertSame(0, $exit);
+        self::assertSame('existing', $this->finding($report, '*')['status']);
+        foreach ([['*' => true], ['*' => true, 'untrusted/*' => false]] as $changed) {
+            $this->json('composer.json', ['config' => ['allow-plugins' => $changed]]);
+            [$exit, $report] = $this->runCli(['--base-ref=HEAD']);
+            self::assertSame(1, $exit);
+            self::assertSame('changed', $this->finding($report, '*')['status']);
+            self::assertTrue($this->finding($report, '*')['gating']);
+        }
+    }
+
     public function testProductionAndAllScopesFilterComposerAndNpmDevPackages(): void
     {
         $this->json('composer.json', []);

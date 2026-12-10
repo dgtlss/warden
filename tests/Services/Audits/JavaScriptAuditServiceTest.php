@@ -9,6 +9,7 @@ use Dgtlss\Warden\Services\Audits\SupplyChainAuditService;
 use Dgtlss\Warden\Tests\TestCase;
 use Dgtlss\Warden\ValueObjects\AuditContext;
 use Dgtlss\Warden\ValueObjects\AuditReport;
+use Illuminate\Filesystem\Filesystem;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Symfony\Component\Process\Process;
 
@@ -31,11 +32,7 @@ final class JavaScriptAuditServiceTest extends TestCase
     protected function tearDown(): void
     {
         $this->app->setBasePath($this->originalBasePath);
-        foreach (glob($this->temporaryBasePath . '/*') ?: [] as $path) {
-            unlink($path);
-        }
-
-        rmdir($this->temporaryBasePath);
+        (new Filesystem())->deleteDirectory($this->temporaryBasePath);
         parent::tearDown();
     }
 
@@ -56,8 +53,8 @@ final class JavaScriptAuditServiceTest extends TestCase
         if ($manager === 'pnpm') {
             $expected[] = '--config.ignore-pnpmfile=true';
             array_push($expected, ...($scope === 'production'
-                ? ['--prod', '--only=prod', '--optional']
-                : ['--prod=false', '--dev=false', '--only=null', '--optional']));
+                ? ['--prod', '--dev=false', '--config.only=prod', '--optional']
+                : ['--prod=false', '--dev=false', '--config.only=null', '--optional']));
             $expected[] = '--audit-level=low';
         } elseif ($scope === 'production') {
             $expected[] = $manager === 'npm' ? '--omit=dev' : '--prod';
@@ -298,6 +295,124 @@ final class JavaScriptAuditServiceTest extends TestCase
         $dependencyResult = $scanner->run(new AuditContext());
         self::assertSame('workspace_coverage_unverified', $dependencyResult->errors[0]->code);
         self::assertSame([], $scanner->command);
+    }
+
+    #[DataProvider('bunRegistryConfigurations')]
+    public function testBunSeparateRegistryCoverageCannotPassAsClean(string $filename, string $contents, string $scope): void
+    {
+        $this->project('bun');
+        file_put_contents(base_path($filename), $contents);
+        $scanner = $this->scanner('{}');
+        $result = $scanner->run(new AuditContext(scope: $scope));
+        self::assertFalse($result->succeeded());
+        self::assertStringContainsString('registry', $result->errors[0]->message);
+        self::assertSame([], $scanner->command);
+        self::assertSame(2, (new AuditReport(new AuditContext(), [$result]))->exitCode());
+    }
+
+    /** @return iterable<string, array{string, string, string}> */
+    public static function bunRegistryConfigurations(): iterable
+    {
+        foreach (['production', 'all'] as $scope) {
+            yield 'npmrc-' . $scope => ['.npmrc', "@company:registry=https://private.example/\n", $scope];
+            yield 'quoted npmrc-' . $scope => ['.npmrc', "'@company:registry'=https://private.example/\n", $scope];
+            yield 'redirected npmrc-' . $scope => ['.npmrc', "userconfig=/unverified/npmrc\n", $scope];
+            yield 'bunfig-' . $scope => ['bunfig.toml', "[install.scopes]\ncompany = 'https://private.example/'\n", $scope];
+            yield 'inline bunfig-' . $scope => ['bunfig.toml', 'install = { scopes = { company = "https://private.example/" } }', $scope];
+        }
+    }
+
+    public function testBunAncestorRegistryConfigurationIsChecked(): void
+    {
+        $this->project('bun');
+        $child = base_path('child');
+        mkdir($child);
+        copy(base_path('package.json'), $child . '/package.json');
+        copy(base_path('bun.lock'), $child . '/bun.lock');
+        file_put_contents(base_path('.npmrc'), "@company:registry=https://private.example/\n");
+        $this->app->setBasePath($child);
+        $scanner = $this->scanner('{}');
+        $result = $scanner->run(new AuditContext());
+        self::assertFalse($result->succeeded());
+        self::assertStringContainsString('registry', $result->errors[0]->message);
+        self::assertSame([], $scanner->command);
+    }
+
+    public function testBunUserConfigurationIsCheckedWithoutProjectRegistryConfiguration(): void
+    {
+        $this->project('bun');
+        $configDirectory = base_path('user-config');
+        mkdir($configDirectory);
+        $previous = getenv('XDG_CONFIG_HOME');
+        putenv('XDG_CONFIG_HOME=' . $configDirectory);
+        try {
+            foreach (['.npmrc' => "@company:registry=https://private.example/\n", '.bunfig.toml' => "[install.scopes]\ncompany = 'https://private.example/'\n"] as $filename => $contents) {
+                file_put_contents($configDirectory . '/' . $filename, $contents);
+                $scanner = $this->scanner('{}');
+                $result = $scanner->run(new AuditContext());
+                self::assertFalse($result->succeeded());
+                self::assertStringContainsString('registry', $result->errors[0]->message);
+                self::assertSame([], $scanner->command);
+                unlink($configDirectory . '/' . $filename);
+            }
+        } finally {
+            putenv($previous === false ? 'XDG_CONFIG_HOME' : 'XDG_CONFIG_HOME=' . $previous);
+        }
+    }
+
+    public function testBunExplicitLockRegistryAndNonRegistryDependenciesAreIncomplete(): void
+    {
+        $this->project('bun');
+        foreach ([['example@1.0.0', 'https://private.example/example.tgz', [], 'sha512-AAAA'], ['example@file:../example', []]] as $package) {
+            file_put_contents(base_path('bun.lock'), json_encode(['lockfileVersion' => 1, 'workspaces' => ['' => []], 'packages' => ['example' => $package]], JSON_THROW_ON_ERROR));
+            $scanner = $this->scanner('{}');
+            $result = $scanner->run(new AuditContext());
+            self::assertFalse($result->succeeded());
+            self::assertStringContainsString('registry coverage', $result->errors[0]->message);
+            self::assertSame([], $scanner->command);
+        }
+    }
+
+    #[DataProvider('bunDuplicateLayouts')]
+    public function testBunDuplicateNamesCannotMisreportProductionVersionsOrSkipDescendants(string $secondParentSection, string $name): void
+    {
+        $this->project('bun');
+        $root = ['dependencies' => ['first' => '1.0.0']];
+        $root[$secondParentSection]['second'] = '1.0.0';
+        file_put_contents(base_path('bun.lock'), json_encode([
+            'lockfileVersion' => 1,
+            'workspaces' => ['' => $root],
+            'packages' => [
+                'first' => ['first@1.0.0', '', ['dependencies' => [$name => '1.0.0']], 'sha512-AAAA'],
+                'second' => ['second@1.0.0', '', ['dependencies' => [$name => '2.0.0']], 'sha512-AAAA'],
+                $name => [$name . '@1.0.0', '', [], 'sha512-AAAA'],
+                'second/' . $name => [$name . '@2.0.0', '', ['dependencies' => ['shadowed' => '1.0.0']], 'sha512-AAAA'],
+                'shadowed' => ['shadowed@1.0.0', '', [], 'sha512-AAAA'],
+            ],
+        ], JSON_THROW_ON_ERROR));
+        $scanner = $this->scanner('{}');
+        $result = $scanner->run(new AuditContext(scope: 'production'));
+        self::assertFalse($result->succeeded());
+        self::assertStringContainsString('duplicate locked package names', $result->errors[0]->message);
+        self::assertSame([], $scanner->command);
+        self::assertTrue($scanner->run(new AuditContext(scope: 'all'))->succeeded());
+    }
+
+    /** @return iterable<string, array{string, string}> */
+    public static function bunDuplicateLayouts(): iterable
+    {
+        yield 'production and development versions' => ['devDependencies', 'shared'];
+        yield 'two production versions with shadowed descendants' => ['dependencies', 'shared'];
+        yield 'scoped duplicate versions' => ['dependencies', '@company/shared'];
+    }
+
+    public function testBunScopedPackagesAtDefaultRegistryRemainAuditable(): void
+    {
+        $this->project('bun');
+        file_put_contents(base_path('bun.lock'), '{"lockfileVersion":1,"workspaces":{"":{"dependencies":{"@company/shared":"1.0.0"}}},"packages":{"@company/shared":["@company/shared@1.0.0","",{},"sha512-AAAA"]}}');
+        foreach (['production', 'all'] as $scope) {
+            self::assertTrue($this->scanner('{}')->run(new AuditContext(scope: $scope))->succeeded());
+        }
     }
 
     public function testPnpmWorkspaceFileCannotBeMistakenForRootOnlyCoverage(): void

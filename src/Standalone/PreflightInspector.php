@@ -190,12 +190,18 @@ final class PreflightInspector
         if ($plugins === true) {
             $this->add('composer.plugin-policy', 'composer.json', '*', 'All Composer plugins are allowed', true, 'high');
         } elseif (is_array($plugins)) {
+            $policy = [];
             foreach ($plugins as $name => $allowed) {
                 if (!is_bool($allowed)) {
                     $this->invalid('composer.json', 'config.allow-plugins');
                 }
+                $policy[] = ['pattern' => (string) $name, 'allowed' => $allowed];
+            }
+            $policyIdentity = hash('sha256', json_encode($policy, JSON_THROW_ON_ERROR));
+            foreach ($plugins as $name => $allowed) {
                 if ($allowed) {
-                    $this->add('composer.plugin-policy', 'composer.json', (string) $name, 'Composer plugin execution is allowed', $allowed, $name === '*' ? 'high' : 'low');
+                    $unrestricted = preg_match('/^\*+(?:\/\*+)?$/D', (string) $name) === 1;
+                    $this->add('composer.plugin-policy', 'composer.json', (string) $name, 'Composer plugin execution is allowed', $policyIdentity, $unrestricted ? 'high' : 'low');
                 }
             }
         }

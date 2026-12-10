@@ -26,7 +26,7 @@ class NpmAuditService implements AuditServiceInterface
     {
         try {
             $lock = JavaScriptLockfile::detect();
-            $coverageProblem = $lock?->auditCoverageProblem();
+            $coverageProblem = $lock?->auditCoverageProblem($auditContext->scope);
         } catch (RuntimeException $runtimeException) {
             return AuditResult::failed($this->getName(), 'lockfile_selection_failed', $runtimeException->getMessage());
         }
@@ -53,10 +53,10 @@ class NpmAuditService implements AuditServiceInterface
 
         if ($lock->manager === 'pnpm') {
             $command[] = '--config.ignore-pnpmfile=true';
-            // Reset pnpm's mutually exclusive selectors so local production/only settings cannot narrow all scope.
+            // --only was removed in pnpm 12; the config override also resets pnpm 10's local selector.
             array_push($command, ...($auditContext->scope === 'production'
-                ? ['--prod', '--only=prod', '--optional']
-                : ['--prod=false', '--dev=false', '--only=null', '--optional']));
+                ? ['--prod', '--dev=false', '--config.only=prod', '--optional']
+                : ['--prod=false', '--dev=false', '--config.only=null', '--optional']));
             $command[] = '--audit-level=low';
         } elseif ($auditContext->scope === 'production') {
             $command[] = $lock->manager === 'npm' ? '--omit=dev' : '--prod';
