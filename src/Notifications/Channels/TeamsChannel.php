@@ -162,7 +162,7 @@ class TeamsChannel implements ReportNotificationChannel
     {
         $appName = config('warden.app_name', 'Application');
         $totalPackages = count($abandonedPackages);
-        $packagesWithReplacements = array_filter($abandonedPackages, fn($pkg) => !empty($pkg['replacement']));
+        $packagesWithReplacements = array_filter($abandonedPackages, fn($pkg): bool => !empty($pkg['replacement']));
 
         $packagesText = '';
         foreach (array_slice($abandonedPackages, 0, 10) as $package) { // Limit to prevent size issues

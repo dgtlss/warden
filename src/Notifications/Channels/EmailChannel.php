@@ -144,7 +144,7 @@ class EmailChannel implements ReportNotificationChannel
             'scanDate' => Carbon::now(),
             'totalPackages' => count($abandonedPackages),
             'abandonedPackages' => $abandonedPackages,
-            'packagesWithReplacements' => array_filter($abandonedPackages, fn($pkg) => !empty($pkg['replacement'])),
+            'packagesWithReplacements' => array_filter($abandonedPackages, fn($pkg): bool => !empty($pkg['replacement'])),
         ];
     }
 

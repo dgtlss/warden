@@ -5,6 +5,7 @@ namespace Dgtlss\Warden\Notifications\Channels;
 use Dgtlss\Warden\Contracts\ReportNotificationChannel;
 use Dgtlss\Warden\Notifications\ReportMessage;
 use Dgtlss\Warden\ValueObjects\AuditReport;
+use Dgtlss\Warden\ValueObjects\Finding;
 use Illuminate\Support\Facades\Http;
 
 class SlackChannel implements ReportNotificationChannel
@@ -22,9 +23,44 @@ class SlackChannel implements ReportNotificationChannel
             return;
         }
 
-        $title = ReportMessage::title($auditReport);
         $body = ReportMessage::body($auditReport);
-        Http::post($this->webhookUrl, ['text' => $title . PHP_EOL . $body])->throw();
+        $text = ReportMessage::title($auditReport, 100) . PHP_EOL . $body;
+        if (mb_strlen($text, 'UTF-8') > 40000) {
+            $text = mb_substr($text, 0, 39000, 'UTF-8') . "\n[Report truncated. See full audit output for remaining details.]";
+        }
+
+        $payload = ['text' => $text];
+        if ($auditReport->errors() === [] && $auditReport->findings() !== []) {
+            $findings = array_map(
+                static fn (Finding $finding): array => [
+                    'source' => $finding->source,
+                    'package' => $finding->package ?? 'application',
+                    'title' => $finding->title,
+                    'severity' => $finding->severity->value,
+                    'cve' => $finding->reference,
+                    'id' => $finding->id,
+                    'path' => $finding->path,
+                    'line' => $finding->line,
+                    'blocking' => $finding->blocking,
+                ],
+                $auditReport->findings(),
+            );
+            $blocks = $this->buildFindingsBlocks($findings);
+            $blocks[1]['text']['text'] = explode("\n", $body)[0];
+            if (count($blocks) <= 50) {
+                $payload['blocks'] = $blocks;
+                foreach ($blocks as $block) {
+                    $blockText = $block['text']['text'] ?? $block['elements'][0]['text'] ?? '';
+                    $limit = $block['type'] === 'header' ? 150 : 3000;
+                    if (mb_strlen($blockText, 'UTF-8') > $limit) {
+                        unset($payload['blocks']);
+                        break;
+                    }
+                }
+            }
+        }
+
+        Http::post($this->webhookUrl, $payload)->throw();
     }
 
     /** @param array<array<string, mixed>> $findings */
@@ -117,18 +153,37 @@ class SlackChannel implements ReportNotificationChannel
                 default => '⚪'
             };
 
+            $severity = ucfirst($finding['severity']);
+            if (isset($finding['blocking'])) {
+                $severity .= $finding['blocking'] ? ' (blocking)' : ' (advisory)';
+            }
+
+            $text = sprintf(
+                "%s *%s* - %s\n*Package:* `%s`\n*Source:* %s",
+                $severityEmoji,
+                $severity,
+                $finding['title'],
+                $finding['package'] ?? 'application',
+                $finding['source'] ?? 'unknown'
+            );
+            if (isset($finding['id'])) {
+                $text .= sprintf("\n*Rule:* `%s`", $finding['id']);
+            }
+
+            if (isset($finding['path'])) {
+                $location = $finding['path'];
+                if (isset($finding['line'])) {
+                    $location .= ':' . $finding['line'];
+                }
+
+                $text .= sprintf("\n*Location:* `%s`", $location);
+            }
+
             $blocks[] = [
                 'type' => 'section',
                 'text' => [
                     'type' => 'mrkdwn',
-                    'text' => sprintf(
-                        "%s *%s* - %s\n*Package:* `%s`\n*Source:* %s",
-                        $severityEmoji,
-                        ucfirst($finding['severity']),
-                        $finding['title'],
-                        $finding['package'] ?? 'application',
-                        $finding['source'] ?? 'unknown'
-                    )
+                    'text' => $text
                 ]
             ];
 
