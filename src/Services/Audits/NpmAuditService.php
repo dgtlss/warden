@@ -10,8 +10,10 @@ use Dgtlss\Warden\ValueObjects\AuditContext;
 use Dgtlss\Warden\ValueObjects\AuditResult;
 use Dgtlss\Warden\ValueObjects\Finding;
 use JsonException;
+use RuntimeException;
 use Symfony\Component\Process\Exception\ProcessTimedOutException;
 use Symfony\Component\Process\Process;
+use UnexpectedValueException;
 
 class NpmAuditService implements AuditServiceInterface
 {
@@ -22,21 +24,57 @@ class NpmAuditService implements AuditServiceInterface
 
     public function run(AuditContext $auditContext): AuditResult
     {
-        $lockfile = is_file(base_path('npm-shrinkwrap.json')) ? 'npm-shrinkwrap.json' : 'package-lock.json';
-        if (!is_file(base_path($lockfile))) {
+        try {
+            $lock = JavaScriptLockfile::detect();
+            $coverageProblem = $lock?->auditCoverageProblem($auditContext->scope);
+        } catch (RuntimeException $runtimeException) {
+            return AuditResult::failed($this->getName(), 'lockfile_selection_failed', $runtimeException->getMessage());
+        }
+
+        if (!$lock instanceof JavaScriptLockfile) {
             return AuditResult::complete($this->getName());
         }
 
-        $command = ['npm', 'audit', '--json', '--package-lock-only'];
-        if ($auditContext->scope === 'production') {
-            $command[] = '--omit=dev';
+        if ($coverageProblem !== null) {
+            return AuditResult::failed($this->getName(), 'workspace_coverage_unverified', $coverageProblem);
         }
 
-        $process = $this->createProcess($command, $auditContext->timeout);
+        if ($lock->path === null) {
+            return AuditResult::failed($this->getName(), 'missing_lockfile', sprintf('Commit a %s lockfile before auditing JavaScript dependencies.', $lock->manager));
+        }
+
+        $command = [$lock->manager, 'audit', '--json'];
+        if ($lock->manager === 'npm') {
+            $command[] = '--package-lock-only';
+            $command[] = '--include=prod';
+            $command[] = '--include=optional';
+            $command[] = '--include=peer';
+        }
+
+        if ($lock->manager === 'pnpm') {
+            $command[] = '--config.ignore-pnpmfile=true';
+            // --only was removed in pnpm 12; the config override also resets pnpm 10's local selector.
+            array_push($command, ...($auditContext->scope === 'production'
+                ? ['--prod', '--dev=false', '--config.only=prod', '--optional']
+                : ['--prod=false', '--dev=false', '--config.only=null', '--optional']));
+            $command[] = '--audit-level=low';
+        } elseif ($auditContext->scope === 'production') {
+            $command[] = $lock->manager === 'npm' ? '--omit=dev' : '--prod';
+        } elseif ($lock->manager === 'npm') {
+            $command[] = '--include=dev';
+        }
+
         try {
+            $process = $this->createProcess($command, $auditContext->timeout);
             $process->run();
         } catch (ProcessTimedOutException) {
-            return AuditResult::failed($this->getName(), 'timeout', 'npm audit exceeded the configured timeout.');
+            return AuditResult::failed($this->getName(), 'timeout', $lock->manager . ' audit exceeded the configured timeout.');
+        } catch (RuntimeException $exception) {
+            return AuditResult::failed($this->getName(), 'scanner_failed', $exception->getMessage());
+        }
+
+        if (in_array($process->getExitCode(), [126, 127], true)) {
+            return AuditResult::failed($this->getName(), 'scanner_unavailable', sprintf('%s could not be executed: %s', $lock->manager, trim($process->getErrorOutput())));
         }
 
         try {
@@ -49,17 +87,28 @@ class NpmAuditService implements AuditServiceInterface
             );
         }
 
-        if (!is_array($decoded)) {
-            return AuditResult::failed($this->getName(), 'malformed_output', 'npm audit returned an unexpected JSON value.');
+        if (!is_array($decoded) || !str_starts_with(ltrim($process->getOutput()), '{')) {
+            return AuditResult::failed($this->getName(), 'malformed_output', $lock->manager . ' audit returned an unexpected JSON value.');
         }
 
-        $findings = $this->findingsFrom($decoded['vulnerabilities'] ?? [], $lockfile);
-        if (!$process->isSuccessful() && $findings === []) {
+        if ($lock->manager !== 'bun' && (isset($decoded['error']) || isset($decoded['code']))) {
+            return AuditResult::failed($this->getName(), 'scanner_failed', $this->scannerError($decoded, $process, $lock->manager));
+        }
+
+        try {
+            $findings = $lock->manager === 'npm'
+                ? $this->findingsFrom($decoded['vulnerabilities'] ?? null, $lock->path)
+                : $this->nativeFindingsFrom($decoded, $lock);
+        } catch (UnexpectedValueException $unexpectedValueException) {
+            return AuditResult::failed($this->getName(), 'malformed_output', $unexpectedValueException->getMessage());
+        }
+
+        if (!in_array($process->getExitCode(), [0, 1], true) || (!$process->isSuccessful() && $findings === [])) {
             return AuditResult::failed(
                 $this->getName(),
                 'scanner_failed',
-                $this->npmError($decoded, $process),
-            );
+                $this->scannerError($decoded, $process, $lock->manager),
+            )->withFindings($findings);
         }
 
         return AuditResult::complete($this->getName(), $findings);
@@ -68,7 +117,10 @@ class NpmAuditService implements AuditServiceInterface
     /** @param list<string> $command */
     protected function createProcess(array $command, int $timeout): Process
     {
-        $process = new Process($command, base_path());
+        $process = new Process($command, base_path(), [
+            'COREPACK_ENABLE_NETWORK' => '0',
+            'npm_config_manage_package_manager_versions' => 'false',
+        ]);
         $process->setTimeout($timeout);
 
         return $process;
@@ -78,19 +130,27 @@ class NpmAuditService implements AuditServiceInterface
     private function findingsFrom(mixed $vulnerabilities, string $lockfile): array
     {
         if (!is_array($vulnerabilities)) {
-            return [];
+            throw new UnexpectedValueException('npm audit did not return a vulnerabilities map.');
         }
 
         $findings = [];
         foreach ($vulnerabilities as $package => $vulnerability) {
-            if (!is_string($package) || !is_array($vulnerability)) {
-                continue;
+            if (!is_string($package) || !is_array($vulnerability) || !in_array($vulnerability['severity'] ?? null, ['info', 'low', 'moderate', 'high', 'critical'], true)) {
+                throw new UnexpectedValueException('npm audit returned an invalid vulnerability.');
             }
 
-            $advisories = array_values(array_filter(
-                is_array($vulnerability['via'] ?? null) ? $vulnerability['via'] : [],
-                'is_array',
-            ));
+            $via = $vulnerability['via'] ?? [];
+            if (!is_array($via)) {
+                throw new UnexpectedValueException('npm audit returned an invalid advisory list.');
+            }
+
+            foreach ($via as $entry) {
+                if (!is_string($entry) && !is_array($entry)) {
+                    throw new UnexpectedValueException('npm audit returned an invalid advisory.');
+                }
+            }
+
+            $advisories = array_values(array_filter($via, 'is_array'));
             if ($advisories === []) {
                 $advisories = [$vulnerability];
             }
@@ -104,7 +164,7 @@ class NpmAuditService implements AuditServiceInterface
                     id: 'npm.advisory.' . hash('sha256', $identifier),
                     source: $this->getName(),
                     title: is_string($advisory['title'] ?? null) ? $advisory['title'] : 'Dependency security advisory',
-                    severity: Severity::fromScannerValue($advisory['severity'] ?? $vulnerability['severity'] ?? null),
+                    severity: Severity::fromScannerValue($advisory['severity'] ?? $vulnerability['severity']),
                     description: sprintf('%s contains a known vulnerability.', $package),
                     remediation: 'Upgrade the dependency using the remediation provided by npm.',
                     package: $package,
@@ -123,12 +183,67 @@ class NpmAuditService implements AuditServiceInterface
     }
 
     /** @param array<string, mixed> $decoded */
-    private function npmError(array $decoded, Process $process): string
+    private function scannerError(array $decoded, Process $process, string $manager): string
     {
-        $message = $decoded['error']['summary'] ?? $decoded['error']['detail'] ?? null;
+        $error = $decoded['error'] ?? null;
+        $message = is_array($error) ? ($error['summary'] ?? $error['detail'] ?? null) : $error;
+        $message ??= $decoded['message'] ?? null;
 
         return is_string($message) && $message !== ''
             ? $message
-            : (trim($process->getErrorOutput()) ?: sprintf('npm audit exited with code %d.', $process->getExitCode()));
+            : (trim($process->getErrorOutput()) ?: sprintf('%s audit exited with code %d.', $manager, $process->getExitCode()));
+    }
+
+    /**
+     * @param array<string, mixed> $decoded
+     * @return list<Finding>
+     */
+    private function nativeFindingsFrom(array $decoded, JavaScriptLockfile $lock): array
+    {
+        $advisories = $lock->manager === 'pnpm' ? ($decoded['advisories'] ?? null) : $decoded;
+        if (!is_array($advisories)) {
+            throw new UnexpectedValueException($lock->manager . ' audit did not return an advisories map.');
+        }
+
+        $findings = [];
+        foreach ($advisories as $name => $entries) {
+            if ($lock->manager === 'pnpm') {
+                $entries = [$entries];
+            } elseif (!is_string($name) || !is_array($entries) || !array_is_list($entries) || $entries === []) {
+                throw new UnexpectedValueException('bun audit returned an invalid package advisories list.');
+            }
+
+            foreach ($entries as $entry) {
+                if (!is_array($entry)) {
+                    throw new UnexpectedValueException($lock->manager . ' audit returned an invalid advisory.');
+                }
+
+                $package = $lock->manager === 'pnpm' ? ($entry['module_name'] ?? null) : $name;
+                foreach ([$package, $entry['title'] ?? null, $entry['url'] ?? null, $entry['vulnerable_versions'] ?? null] as $required) {
+                    if (!is_string($required) || $required === '') {
+                        throw new UnexpectedValueException($lock->manager . ' audit returned an advisory without required fields.');
+                    }
+                }
+
+                if (!in_array($entry['severity'] ?? null, ['info', 'low', 'moderate', 'high', 'critical'], true) || (!is_int($entry['id'] ?? null) && !is_string($entry['id'] ?? null))) {
+                    throw new UnexpectedValueException($lock->manager . ' audit returned an invalid advisory severity or ID.');
+                }
+
+                $findings[] = new Finding(
+                    id: 'npm.advisory.' . hash('sha256', (string) $entry['id']),
+                    source: $this->getName(),
+                    title: $entry['title'],
+                    severity: $entry['severity'] === 'info' ? Severity::Low : Severity::fromScannerValue($entry['severity']),
+                    description: sprintf('%s contains a known vulnerability.', $package),
+                    remediation: sprintf('Upgrade the dependency using the remediation provided by %s.', $lock->manager),
+                    package: $package,
+                    reference: $entry['url'],
+                    path: $lock->path,
+                    metadata: ['affected_versions' => $entry['vulnerable_versions'], 'package_manager' => $lock->manager],
+                );
+            }
+        }
+
+        return $findings;
     }
 }

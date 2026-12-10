@@ -15,6 +15,7 @@ final readonly class AuditReport implements JsonSerializable
      * @param list<AuditResult> $audits
      * @param list<Finding> $ignoredFindings
      * @param list<AuditError> $configurationErrors
+     * @param list<Finding>|null $introducedFindings
      */
     public function __construct(
         public AuditContext $context,
@@ -23,6 +24,7 @@ final readonly class AuditReport implements JsonSerializable
         public array $configurationErrors = [],
         public ?CarbonImmutable $scannedAt = null,
         public string $failOn = 'low',
+        public ?array $introducedFindings = null,
     ) {
     }
 
@@ -82,17 +84,24 @@ final readonly class AuditReport implements JsonSerializable
      */
     public function withFilteredFindings(array $audits, array $ignoredFindings, array $configurationErrors): self
     {
-        return new self($this->context, $audits, $ignoredFindings, $configurationErrors, $this->scannedAt, $this->failOn);
+        return new self($this->context, $audits, $ignoredFindings, $configurationErrors, $this->scannedAt, $this->failOn, $this->introducedFindings);
     }
 
     public function withGate(string $failOn): self
     {
-        return new self($this->context, $this->audits, $this->ignoredFindings, $this->configurationErrors, $this->scannedAt, $failOn);
+        return new self($this->context, $this->audits, $this->ignoredFindings, $this->configurationErrors, $this->scannedAt, $failOn, $this->introducedFindings);
+    }
+
+    /** @param list<Finding> $findings */
+    public function withIntroducedFindings(array $findings): self
+    {
+        return new self($this->context, $this->audits, $this->ignoredFindings, $this->configurationErrors, $this->scannedAt, $this->failOn, $findings);
     }
 
     public function failsGate(Finding $finding): bool
     {
         return $this->failOn !== 'never' && $finding->blocking
+            && ($this->introducedFindings === null || in_array($finding, $this->introducedFindings, true))
             && $finding->severity->weight() >= Severity::from($this->failOn)->weight();
     }
 

@@ -102,7 +102,12 @@ final class GitLabReporter implements ReportFormatter
         foreach ($files as $path => $dependencies) {
             $output[] = [
                 'path' => $path,
-                'package_manager' => in_array($path, ['package-lock.json', 'npm-shrinkwrap.json'], true) ? 'npm' : 'composer',
+                'package_manager' => match ($path) {
+                    'package-lock.json', 'npm-shrinkwrap.json' => 'npm',
+                    'pnpm-lock.yaml' => 'pnpm',
+                    'bun.lock' => 'bun',
+                    default => 'composer',
+                },
                 'dependencies' => $dependencies,
             ];
         }

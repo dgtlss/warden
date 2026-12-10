@@ -1,0 +1,13 @@
+{
+  // Bun's text lockfile uses JSONC, including trailing commas.
+  "lockfileVersion": 1,
+  "workspaces": {
+    "": {
+      "name": "warden-fixture",
+      "dependencies": { "example": "^1.0.0", },
+      "devDependencies": { "development": "^2.0.0", },
+      "optionalDependencies": { "optional": "^3.0.0", },
+    },
+  },
+  "packages": {},
+}

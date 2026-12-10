@@ -11,6 +11,7 @@ use Dgtlss\Warden\ValueObjects\AuditError;
 use Dgtlss\Warden\ValueObjects\AuditResult;
 use Dgtlss\Warden\ValueObjects\Finding;
 use JsonException;
+use RuntimeException;
 use Symfony\Component\Process\Process;
 
 class SupplyChainAuditService implements AuditServiceInterface
@@ -33,14 +34,15 @@ class SupplyChainAuditService implements AuditServiceInterface
         }
 
         [$composerFindings, $composerErrors] = $this->composerValidation();
+        [$javascriptFindings, $javascriptErrors] = $this->javascriptLockFindings();
         $findings = [
             ...$composerFindings,
             ...$this->composerConfigurationFindings($composer),
             ...$this->composerReleaseFindings($auditContext),
-            ...$this->javascriptLockFindings(),
+            ...$javascriptFindings,
         ];
 
-        return new AuditResult($this->getName(), $findings, $composerErrors);
+        return new AuditResult($this->getName(), $findings, [...$composerErrors, ...$javascriptErrors]);
     }
 
     /** @return array{0: list<Finding>, 1: list<AuditError>} */
@@ -155,68 +157,44 @@ class SupplyChainAuditService implements AuditServiceInterface
         return $findings;
     }
 
-    /** @return list<Finding> */
+    /** @return array{0: list<Finding>, 1: list<AuditError>} */
     private function javascriptLockFindings(): array
     {
-        if (!is_file(base_path('package.json'))) {
-            return [];
-        }
-
-        $lockPath = is_file(base_path('npm-shrinkwrap.json')) ? 'npm-shrinkwrap.json' : 'package-lock.json';
-        $supportedLock = is_file(base_path($lockPath));
-        $unsupported = array_values(array_filter(
-            ['yarn.lock', 'pnpm-lock.yaml', 'bun.lock', 'bun.lockb'],
-            static fn (string $path): bool => is_file(base_path($path)),
-        ));
-
-        if (!$supportedLock) {
-            return [new Finding(
-                id: $unsupported === [] ? 'supply-chain.javascript-lock.missing' : 'supply-chain.javascript-lock.unsupported',
-                source: $this->getName(),
-                title: $unsupported === [] ? 'JavaScript lockfile is missing' : 'JavaScript lockfile is not yet supported',
-                severity: $unsupported === [] ? Severity::High : Severity::Medium,
-                description: $unsupported === []
-                    ? 'JavaScript dependency versions are not pinned.'
-                    : sprintf('Warden cannot audit %s yet.', implode(', ', $unsupported)),
-                remediation: $unsupported === []
-                    ? 'Generate and commit a package-lock.json file.'
-                    : 'Run the package manager audit separately and select --skip=npm.',
-                path: 'package.json',
-            )];
-        }
-
-        $package = $this->readJson('package.json');
-        $lock = $this->readJson($lockPath);
-        if ($package === null || $lock === null) {
-            return [new Finding(
-                id: 'supply-chain.javascript-lock.invalid',
-                source: $this->getName(),
-                title: 'JavaScript manifest or lockfile is invalid',
-                severity: Severity::High,
-                description: sprintf('package.json and %s must contain valid JSON.', $lockPath),
-                remediation: 'Regenerate package-lock.json with npm install --package-lock-only.',
-                path: $lockPath,
-            )];
-        }
-
-        $root = is_array($lock['packages'][''] ?? null) ? $lock['packages'][''] : [];
-        foreach (['dependencies', 'devDependencies', 'optionalDependencies'] as $key) {
-            $manifestDependencies = is_array($package[$key] ?? null) ? $package[$key] : [];
-            $lockedDependencies = is_array($root[$key] ?? null) ? $root[$key] : [];
-            if ($manifestDependencies !== $lockedDependencies) {
-                return [new Finding(
-                    id: 'supply-chain.javascript-lock.stale',
-                    source: $this->getName(),
-                    title: 'JavaScript lockfile is not synchronized',
-                    severity: Severity::High,
-                    description: sprintf('%s differs between package.json and %s.', $key, $lockPath),
-                    remediation: 'Run npm install --package-lock-only and commit package-lock.json.',
-                    path: $lockPath,
-                )];
+        try {
+            $lock = JavaScriptLockfile::detect();
+            if (!$lock instanceof JavaScriptLockfile) {
+                return [[], []];
             }
-        }
 
-        return [];
+            if ($lock->path === null) {
+                return [[new Finding(
+                    id: 'supply-chain.javascript-lock.missing',
+                    source: $this->getName(),
+                    title: 'JavaScript lockfile is missing',
+                    severity: Severity::High,
+                    description: 'JavaScript dependency versions are not pinned.',
+                    remediation: sprintf('Generate and commit the lockfile for %s.', $lock->manager),
+                    path: 'package.json',
+                )], []];
+            }
+
+            $problem = $lock->synchronizationProblem();
+            if ($problem === null) {
+                return [[], []];
+            }
+
+            return [[new Finding(
+                id: 'supply-chain.javascript-lock.stale',
+                source: $this->getName(),
+                title: 'JavaScript lockfile is not synchronized',
+                severity: Severity::High,
+                description: $problem,
+                remediation: sprintf('Refresh the lockfile with %s and commit %s.', $lock->manager, $lock->path),
+                path: $lock->path,
+            )], []];
+        } catch (RuntimeException $runtimeException) {
+            return [[], [new AuditError($this->getName(), 'javascript_lock_unverified', $runtimeException->getMessage())]];
+        }
     }
 
     /** @return list<Finding> */

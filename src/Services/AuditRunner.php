@@ -7,6 +7,7 @@ namespace Dgtlss\Warden\Services;
 use Dgtlss\Warden\Contracts\AuditServiceInterface;
 use Dgtlss\Warden\Contracts\CustomAudit;
 use Dgtlss\Warden\Services\Audits\ComposerAuditService;
+use Dgtlss\Warden\Services\Audits\AuthorizationAuditService;
 use Dgtlss\Warden\Services\Audits\LaravelConfigAuditService;
 use Dgtlss\Warden\Services\Audits\NpmAuditService;
 use Dgtlss\Warden\Services\Audits\PlatformAuditService;
@@ -51,7 +52,7 @@ class AuditRunner
     /** @return list<string> */
     public function availableAuditIds(): array
     {
-        $ids = ['supply-chain', 'composer', 'npm', 'laravel-config', 'platform', 'source', 'storage'];
+        $ids = ['supply-chain', 'composer', 'npm', 'laravel-config', 'platform', 'source', 'authorization', 'storage'];
         $customAudits = config('warden.custom_audits', []);
         if (is_array($customAudits)) {
             foreach ($customAudits as $customAudit) {
@@ -87,6 +88,7 @@ class AuditRunner
             LaravelConfigAuditService::class,
             PlatformAuditService::class,
             SourceAuditService::class,
+            AuthorizationAuditService::class,
             StorageAuditService::class,
         ];
         foreach ($builtInClasses as $class) {

@@ -1,0 +1,33 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+// Dependency diagnostics must not corrupt machine-readable stdout.
+ini_set('display_errors', 'stderr');
+
+// Composer's proxy points at the scanner installation, never the inspected project.
+$autoload = $GLOBALS['_composer_autoload_path'] ?? dirname(__DIR__) . '/vendor/autoload.php';
+if (!is_string($autoload) || !is_file($autoload)) {
+    fwrite(STDERR, "Warden's own autoloader is missing. Install the scanner in a trusted, separate directory.\n");
+    exit(2);
+}
+
+require $autoload;
+
+$application = new Symfony\Component\Console\Application('Warden');
+$application->setAutoExit(false);
+$application->setCatchExceptions(false);
+$application->addCommands([new Dgtlss\Warden\Standalone\PreflightCommand()]);
+try {
+    exit($application->run());
+} catch (Throwable) {
+    $report = Dgtlss\Warden\Standalone\PreflightCommand::emptyReport();
+    $report['errors'][] = 'Invalid command or options; see warden preflight --help.';
+    if (in_array('--format=json', $argv, true)) {
+        fwrite(STDOUT, json_encode($report, JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR) . "\n");
+    } else {
+        fwrite(STDERR, $report['errors'][0] . "\n");
+    }
+    exit(2);
+}

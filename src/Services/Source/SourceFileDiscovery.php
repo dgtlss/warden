@@ -18,9 +18,10 @@ final class SourceFileDiscovery
     {
         $this->discoveryErrors = [];
         $maxKb = config('warden.audits.source.max_file_size_kb', 1024);
-        $exclude = config('warden.audits.source.exclude', []);
-        $phpPaths = config('warden.audits.source.php_paths', []);
-        $bladePaths = config('warden.audits.source.blade_paths', []);
+        // Laravel merges published package configuration shallowly; partial audits must retain discovery defaults.
+        $exclude = config('warden.audits.source.exclude', ['vendor', 'node_modules', 'storage', 'bootstrap/cache', 'tests', 'database', 'public/build', '.git']);
+        $phpPaths = config('warden.audits.source.php_paths', ['app', 'bootstrap', 'config', 'routes']);
+        $bladePaths = config('warden.audits.source.blade_paths', ['resources/views']);
 
         if (!is_int($maxKb) || $maxKb < 1 || $maxKb > 10240 || !is_array($exclude) || !is_array($phpPaths) || !is_array($bladePaths)) {
             return ['skipped' => 0, 'php' => [], 'blade' => [], 'secrets' => [], 'errors' => [new AuditError('source', 'invalid_configuration', 'Source paths, exclusions, and max_file_size_kb must be valid.')]];

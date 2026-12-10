@@ -207,6 +207,19 @@ final class ReporterTest extends TestCase
         self::assertSame('2026-01-01T00:00:00', $gitlab['scan']['end_time']);
     }
 
+    public function testGitlabDependencyFilesIdentifyNativeJavaScriptManagers(): void
+    {
+        $findings = [];
+        foreach (['pnpm-lock.yaml', 'bun.lock'] as $path) {
+            $findings[] = new Finding('npm.advisory.test', 'npm', 'Dependency advisory', Severity::High,
+                'Description', package: 'example', path: $path);
+        }
+
+        $auditReport = new AuditReport(new AuditContext(), [AuditResult::complete('npm', $findings)]);
+        $report = json_decode((new GitLabReporter())->format($auditReport), true, flags: JSON_THROW_ON_ERROR);
+        self::assertSame(['pnpm', 'bun'], array_column($report['dependency_files'], 'package_manager'));
+    }
+
     private function report(): AuditReport
     {
         $finding = new Finding(

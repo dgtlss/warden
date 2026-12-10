@@ -141,4 +141,32 @@ final class WardenInitCommandTest extends TestCase
         self::assertNull($reflectionMethod->invoke($this->app->make(WardenInitCommand::class), 'missing.yml'));
         self::assertFileDoesNotExist(base_path('.github/workflows/warden.yml'));
     }
+
+    public function testGithubComparisonCannotUseARepositorySuppliedBaseReport(): void
+    {
+        self::assertSame(0, Artisan::call('warden:init', ['--ci' => 'github']));
+        $workflow = \Symfony\Component\Yaml\Yaml::parseFile(base_path('.github/workflows/warden.yml'));
+        $steps = array_column($workflow['jobs']['warden']['steps'], null, 'name');
+        self::assertSame('read', $workflow['permissions']['actions']);
+        self::assertArrayHasKey('schedule', $workflow['on']);
+        self::assertStringContainsString('--event push --commit "$BASE_SHA"', $steps['Restore trusted base report for PR comparison']['run']);
+        self::assertSame('${{ steps.base_report.outputs.path }}', $steps['Run Warden']['env']['WARDEN_BASE_REPORT']);
+        mkdir(base_path('bin'));
+        mkdir(base_path('.warden-base'));
+        file_put_contents(base_path('.warden-base/warden.json'), 'untrusted repository sentinel');
+        file_put_contents(base_path('bin/php'), "#!/bin/sh\nprintf '%s\\n' \"\$@\" > arguments.txt\n");
+        chmod(base_path('bin/php'), 0755);
+        $environment = ['PATH' => base_path('bin') . ':' . getenv('PATH'), 'WARDEN_BASE_REPORT' => ''];
+        $process = new \Symfony\Component\Process\Process(['bash', '-ec', $steps['Run Warden']['run']], base_path(), $environment);
+        $process->mustRun();
+        self::assertStringNotContainsString('--compare-to', file_get_contents(base_path('arguments.txt')));
+        $environment['WARDEN_BASE_REPORT'] = '/trusted/base report.json';
+        $process = new \Symfony\Component\Process\Process(['bash', '-ec', $steps['Run Warden']['run']], base_path(), $environment);
+        $process->mustRun();
+
+        $arguments = file(base_path('arguments.txt'), FILE_IGNORE_NEW_LINES);
+        self::assertContains('--compare-to=/trusted/base report.json', $arguments);
+        self::assertContains('--only-new', $arguments);
+        self::assertContains('--comparison-output=warden-comparison.json', $arguments);
+    }
 }

@@ -8,6 +8,7 @@ use Carbon\CarbonImmutable;
 use Dgtlss\Warden\Services\AuditRunner;
 use Dgtlss\Warden\Services\NotificationDispatcher;
 use Dgtlss\Warden\Services\ReportFormatterFactory;
+use Dgtlss\Warden\Services\ReportComparisonService;
 use Dgtlss\Warden\Services\SuppressionService;
 use Dgtlss\Warden\ValueObjects\AuditContext;
 use Dgtlss\Warden\ValueObjects\AuditError;
@@ -27,6 +28,9 @@ final class WardenAuditCommand extends Command
         {--report=* : Additional report as format:path (repeatable; same scan and gate)}
         {--only= : Comma-separated audit IDs to run}
         {--skip= : Comma-separated audit IDs to skip}
+        {--compare-to= : Complete base-branch Warden JSON report to compare against}
+        {--only-new : Gate introduced or escalated findings while retaining the full report}
+        {--comparison-output= : Write introduced, existing and resolved findings as a separate JSON report}
         {--notify : Send opt-in notifications after report generation}
         {--notify-on-finding : Send opt-in notifications only when active findings remain}';
 
@@ -64,6 +68,15 @@ final class WardenAuditCommand extends Command
         }
 
         $scannedAt = CarbonImmutable::now();
+        $baseReport = null;
+        if ((string) $this->option('compare-to') !== '') {
+            try {
+                $baseReport = (new ReportComparisonService())->read($this->reportPath((string) $this->option('compare-to')));
+            } catch (Throwable $throwable) {
+                return $this->renderInvalidConfiguration($throwable->getMessage(), $profile, $scope, $format, $outputFile, $failOn);
+            }
+        }
+
         $auditContext = new AuditContext(
             profile: $profile,
             scope: $scope,
@@ -93,6 +106,29 @@ final class WardenAuditCommand extends Command
 
         $auditReport = $auditReport->withGate($failOn);
 
+        $comparison = null;
+        if ($baseReport !== null) {
+            try {
+                $comparison = (new ReportComparisonService())->compare($baseReport, $auditReport);
+                if ((bool) $this->option('only-new')) {
+                    $auditReport = (new ReportComparisonService())->applyGate($auditReport, $comparison);
+                }
+                $comparison['gate'] = ['mode' => (bool) $this->option('only-new') ? 'introduced' : 'all',
+                    'fail_on' => $failOn, 'exit_code' => $auditReport->exitCode()];
+            } catch (Throwable $throwable) {
+                $auditReport = $auditReport->withFilteredFindings($auditReport->audits, $auditReport->ignoredFindings,
+                    [...$auditReport->configurationErrors, new AuditError('comparison', 'comparison_failed', $throwable->getMessage())]);
+                $comparison = ['schema_version' => '1.0.0', 'kind' => 'warden-comparison', 'status' => 'failed', 'errors' => [$throwable->getMessage()]];
+            }
+        }
+
+        if ($comparison !== null && (string) $this->option('comparison-output') !== '') {
+            if (!$this->writeReport(json_encode($comparison, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR) . PHP_EOL,
+                (string) $this->option('comparison-output'))) {
+                return 2;
+            }
+        }
+
         try {
             $rendered = $this->reportFormatterFactory->make(
                 $format,
@@ -106,6 +142,12 @@ final class WardenAuditCommand extends Command
 
         if (!$this->writeReport($rendered, $outputFile)) {
             return 2;
+        }
+
+        if (($comparison['status'] ?? null) === 'completed' && $format === 'console' && $outputFile === '-') {
+            $this->line(sprintf('Comparison: %d introduced, %d existing, %d resolved findings. Gate: %s.',
+                $comparison['summary']['introduced'], $comparison['summary']['existing'], $comparison['summary']['resolved'],
+                $comparison['gate']['mode']));
         }
 
         foreach ($this->additionalReports() as [$reportFormat, $reportPath]) {
@@ -177,6 +219,15 @@ final class WardenAuditCommand extends Command
             'format' => ['console', 'json', 'json-v2.1', 'github', 'gitlab', 'sarif', 'junit'],
         ];
 
+        if (((bool) $this->option('only-new') || (string) $this->option('comparison-output') !== '')
+            && (string) $this->option('compare-to') === '') {
+            return '--only-new and --comparison-output require --compare-to.';
+        }
+
+        if ((string) $this->option('comparison-output') === '-') {
+            return '--comparison-output requires a file path; stdout is reserved for the primary report.';
+        }
+
         foreach (['profile' => $profile, 'scope' => $scope, 'fail-on' => $failOn, 'format' => $format] as $option => $value) {
             if (!in_array($value, $valid[$option], true)) {
                 return sprintf('Invalid --%s value "%s". Expected one of: %s.', $option, $value, implode(', ', $valid[$option]));
@@ -246,7 +297,8 @@ final class WardenAuditCommand extends Command
 
     private function reportDestinationsAreDistinct(string $outputFile): bool
     {
-        $destinations = [...array_column($this->additionalReports(), 1), $outputFile];
+        $destinations = [...array_column($this->additionalReports(), 1), $outputFile,
+            (string) $this->option('comparison-output'), (string) $this->option('compare-to')];
         $seen = [];
         foreach ($destinations as $destination) {
             if ($destination === '-' || $destination === '') {
