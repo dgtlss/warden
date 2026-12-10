@@ -15,7 +15,7 @@ final class GitLabReporter implements ReportFormatter
     public function format(AuditReport $auditReport): string
     {
         $timestamp = ($auditReport->scannedAt ?? now())->format('Y-m-d\TH:i:s');
-        $version = '2.2.1';
+        $version = '2.3.0';
         $component = [
             'id' => 'warden',
             'name' => 'Warden',
