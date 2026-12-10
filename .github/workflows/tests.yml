@@ -42,7 +42,10 @@ jobs:
           key: composer-${{ matrix.php }}-laravel-${{ matrix.laravel }}-${{ hashFiles('composer.json') }}
 
       - name: Select framework version
-        run: composer require --dev orchestra/testbench:${{ matrix.testbench }} --no-update --no-interaction
+        # Compatibility tests include historical releases with known advisories.
+        run: |
+          composer config --json policy.advisories.block false
+          composer require --dev orchestra/testbench:${{ matrix.testbench }} --no-update --no-interaction
 
       - name: Install dependencies
         run: composer update --with-all-dependencies --no-interaction --no-progress
@@ -70,6 +73,9 @@ jobs:
           php-version: '8.3'
           tools: composer
           coverage: none
-      - run: composer require --dev orchestra/testbench:^10.9 --no-update --no-interaction
+      # Minimum-version compatibility must remain testable despite advisories.
+      - run: |
+          composer config --json policy.advisories.block false
+          composer require --dev orchestra/testbench:^10.9 --no-update --no-interaction
       - run: composer update --prefer-lowest --with-all-dependencies --no-interaction --no-progress
       - run: composer test
