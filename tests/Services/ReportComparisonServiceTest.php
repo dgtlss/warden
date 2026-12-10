@@ -1,0 +1,141 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Dgtlss\Warden\Tests\Services;
+
+use Dgtlss\Warden\Enums\Severity;
+use Dgtlss\Warden\Reporters\JsonReporter;
+use Dgtlss\Warden\Services\ReportComparisonService;
+use Dgtlss\Warden\ValueObjects\AuditContext;
+use Dgtlss\Warden\ValueObjects\AuditReport;
+use Dgtlss\Warden\ValueObjects\AuditResult;
+use Dgtlss\Warden\ValueObjects\Finding;
+use InvalidArgumentException;
+use PHPUnit\Framework\TestCase;
+
+final class ReportComparisonServiceTest extends TestCase
+{
+    public function testComparisonRetainsIntroducedExistingAndResolvedFindings(): void
+    {
+        $existing = $this->finding('existing');
+        $resolved = $this->finding('resolved');
+        $introduced = $this->finding('introduced');
+        $base = $this->data($this->report([$existing, $resolved]));
+        $current = $this->report([$existing, $introduced]);
+
+        $comparison = (new ReportComparisonService())->compare($base, $current);
+
+        self::assertSame(['introduced' => 1, 'existing' => 1, 'resolved' => 1], $comparison['summary']);
+        self::assertSame('introduced', $comparison['introduced'][0]['id']);
+        self::assertSame('resolved', $comparison['resolved'][0]['id']);
+        $schema = json_decode(file_get_contents(dirname(__DIR__, 2) . '/resources/schemas/warden-comparison-1.0.0.json'), false, flags: JSON_THROW_ON_ERROR);
+        self::assertTrue((new \Opis\JsonSchema\Validator())->validate(json_decode(json_encode($comparison, JSON_THROW_ON_ERROR)), $schema)->isValid());
+        $gated = $current->withIntroducedFindings(array_column($comparison['introduced'], 'fingerprint'));
+        self::assertFalse($gated->failsGate($existing));
+        self::assertTrue($gated->failsGate($introduced));
+        self::assertCount(2, $gated->findings());
+        self::assertSame(1, $gated->exitCode());
+        self::assertSame(0, $this->report([$existing])->withIntroducedFindings([])->exitCode());
+    }
+
+    public function testSeverityAndDispositionEscalationsAreIntroduced(): void
+    {
+        $base = $this->data($this->report([
+            $this->finding('severity', Severity::Low),
+            $this->finding('blocking')->withBlocking(false),
+        ]));
+
+        $comparison = (new ReportComparisonService())->compare($base, $this->report([
+            $this->finding('severity', Severity::Critical),
+            $this->finding('blocking'),
+        ]));
+
+        self::assertSame(2, $comparison['summary']['introduced']);
+        self::assertSame(0, $comparison['summary']['resolved']);
+    }
+
+    public function testRepeatedFingerprintsAreComparedAsOccurrences(): void
+    {
+        $finding = $this->finding('repeat');
+        $comparison = (new ReportComparisonService())->compare($this->data($this->report([$finding])), $this->report([$finding, $finding]));
+        self::assertSame(['introduced' => 1, 'existing' => 1, 'resolved' => 0], $comparison['summary']);
+    }
+
+    public function testIncompleteCurrentReportCannotClaimResolvedFindings(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        (new ReportComparisonService())->compare($this->data($this->report([$this->finding('existing')])),
+            new AuditReport(new AuditContext(), [AuditResult::failed('test', 'offline', 'Registry unavailable')]));
+    }
+
+    public function testDifferentScopesAreRejected(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        (new ReportComparisonService())->compare($this->data($this->report([])),
+            new AuditReport(new AuditContext(scope: 'all'), [AuditResult::complete('test')]));
+    }
+
+    public function testDifferentAuditCoverageIsRejected(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        (new ReportComparisonService())->compare($this->data($this->report([])),
+            new AuditReport(new AuditContext(), [AuditResult::complete('source')]));
+    }
+
+    public function testDifferentScannerVersionsAreRejected(): void
+    {
+        $base = $this->data($this->report([]));
+        $base['warden_version'] = 'older';
+        $this->expectException(InvalidArgumentException::class);
+        (new ReportComparisonService())->compare($base, $this->report([]));
+    }
+
+    public function testBothPublishedReportSchemasCanBeRead(): void
+    {
+        $file = tempnam(sys_get_temp_dir(), 'warden-compare-');
+        try {
+            foreach ([false, true] as $extended) {
+                file_put_contents($file, (new JsonReporter($extended))->format($this->report([$this->finding('test')])));
+                self::assertCount(1, (new ReportComparisonService())->read($file)['findings']);
+            }
+        } finally {
+            unlink($file);
+        }
+    }
+
+    public function testMalformedAndIncompleteReportsAreRejected(): void
+    {
+        $file = tempnam(sys_get_temp_dir(), 'warden-compare-');
+        try {
+            file_put_contents($file, '{"schema_version":"2.1.0","findings":[]}');
+            $this->expectException(InvalidArgumentException::class);
+            (new ReportComparisonService())->read($file);
+        } finally {
+            unlink($file);
+        }
+    }
+
+    public function testNewOnlyGateCannotHideScanErrorsEvenWithNeverThreshold(): void
+    {
+        $report = new AuditReport(new AuditContext(), [AuditResult::failed('test', 'offline', 'Unavailable')]);
+        self::assertSame(2, $report->withIntroducedFindings([])->withGate('never')->exitCode());
+    }
+
+    /** @param list<Finding> $findings */
+    private function report(array $findings): AuditReport
+    {
+        return new AuditReport(new AuditContext(), [AuditResult::complete('test', $findings)]);
+    }
+
+    private function finding(string $id, Severity $severity = Severity::High): Finding
+    {
+        return new Finding($id, 'test', 'Synthetic finding', $severity, 'Description', path: 'app/Test.php', line: 10);
+    }
+
+    /** @return array<string, mixed> */
+    private function data(AuditReport $report): array
+    {
+        return json_decode(json_encode($report, JSON_THROW_ON_ERROR), true, flags: JSON_THROW_ON_ERROR);
+    }
+}

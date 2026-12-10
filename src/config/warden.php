@@ -34,6 +34,16 @@ return [
         'supply_chain' => [
             'minimum_release_age_days' => 3,
         ],
+        'composer' => [
+            // Optional registry lookup; lockfile evidence is always included.
+            'upgrade_guidance' => false,
+        ],
+        'authorization' => [
+            // Explicit route requirements: 'admin/*' => ['auth', 'can:admin'].
+            'routes' => [],
+            'sensitive_actions' => ['store', 'update', 'destroy'],
+            'sensitive_controllers' => ['*Controller'],
+        ],
         'platform' => [
             'warning_days' => 90,
         ],

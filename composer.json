@@ -15,6 +15,7 @@
         "CVE"
     ],
     "license": "MIT",
+    "bin": ["bin/warden"],
     "autoload": {
         "psr-4": {
             "Dgtlss\\Warden\\": "src/"
@@ -39,9 +40,13 @@
         "illuminate/http": "^12.0|^13.0",
         "illuminate/support": "^12.0|^13.0",
         "guzzlehttp/guzzle": "^7.0",
+        "composer/semver": "^3.4",
         "nikic/php-parser": "^5.8",
+        "opis/json-schema": "^2.4",
+        "symfony/console": "^7.2|^8.0",
         "symfony/finder": "^7.2|^8.0",
-        "symfony/process": "^7.2|^8.0"
+        "symfony/process": "^7.2|^8.0",
+        "symfony/yaml": "^7.2|^8.0"
     },
     "extra": {
         "laravel": {
@@ -55,8 +60,7 @@
         "rector/rector": "^2.2",
         "larastan/larastan": "^3.0",
         "orchestra/testbench": "^10.9|^11.0",
-        "phpunit/phpunit": "^11.5|^12.0",
-        "opis/json-schema": "^2.4"
+        "phpunit/phpunit": "^11.5|^12.0"
     },
     "scripts": {
         "phpstan": "vendor/bin/phpstan analyse --memory-limit=2G",

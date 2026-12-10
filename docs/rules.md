@@ -21,6 +21,11 @@ Every rule has a stable ID and a default disposition. `enforced` findings partic
 | `source.blade.unescaped-output` | advisory | Blade `{!! !!}` output requiring trust review |
 | `source.blade.form-missing-csrf` | advisory | Mutable non-Livewire form without an obvious CSRF directive |
 | `source.laravel.mass-assignment-disabled` | advisory | `$guarded = []` or global `Model::unguard()` |
+| `source.laravel.authorization.route-middleware` | enforced | Statically identifiable route missing explicitly configured required middleware |
+| `source.laravel.authorization.route-middleware-unresolved` | advisory | Dynamic route or middleware configuration prevents verification of explicit requirements |
+| `source.laravel.authorization.sensitive-action` | advisory | Sensitive controller action without statically recognized authorization |
+| `source.laravel.authorization.request-mass-assignment` | advisory | Unfiltered request data reaches a create/update/fill operation requiring model review |
+| `source.laravel.authorization.broad-token-abilities` | advisory | Token creation omits abilities or explicitly grants `*` |
 | `source.php.debug-call` | advisory | Debug/output functions left in application source |
 | `source.php.sensitive-log` | advisory | Secret-named or request data referenced by logging code |
 | `source.php.weak-hash-context` | advisory | MD5 or SHA-1 appearing in a security-named context |

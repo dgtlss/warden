@@ -6,12 +6,14 @@ namespace Dgtlss\Warden\Services\Audits;
 
 use Dgtlss\Warden\Contracts\AuditServiceInterface;
 use Dgtlss\Warden\Enums\Severity;
+use Dgtlss\Warden\Services\Dependencies\ComposerUpgradeGuidance;
 use Dgtlss\Warden\ValueObjects\AuditContext;
 use Dgtlss\Warden\ValueObjects\AuditResult;
 use Dgtlss\Warden\ValueObjects\Finding;
 use JsonException;
 use Symfony\Component\Process\Exception\ProcessTimedOutException;
 use Symfony\Component\Process\Process;
+use Throwable;
 
 class ComposerAuditService implements AuditServiceInterface
 {
@@ -22,6 +24,7 @@ class ComposerAuditService implements AuditServiceInterface
 
     public function run(AuditContext $auditContext): AuditResult
     {
+        $deadline = microtime(true) + $auditContext->timeout;
         if (!is_file(base_path('composer.lock'))) {
             return AuditResult::complete($this->getName());
         }
@@ -59,7 +62,7 @@ class ComposerAuditService implements AuditServiceInterface
         }
 
         $findings = [
-            ...$this->advisoryFindings($decoded['advisories'] ?? []),
+            ...$this->advisoryFindings($decoded['advisories'] ?? [], $auditContext, $deadline),
             ...$this->abandonedFindings($decoded['abandoned'] ?? []),
             ...$this->malwareFindings($decoded['malware'] ?? $decoded['malicious'] ?? []),
         ];
@@ -85,16 +88,34 @@ class ComposerAuditService implements AuditServiceInterface
     }
 
     /** @return list<Finding> */
-    private function advisoryFindings(mixed $advisories): array
+    private function advisoryFindings(mixed $advisories, AuditContext $auditContext, float $deadline): array
     {
         if (!is_array($advisories)) {
             return [];
         }
 
+        $guidance = new ComposerUpgradeGuidance(base_path(), $auditContext->scope);
         $findings = [];
         foreach ($advisories as $package => $issues) {
             if (!is_string($package) || !is_array($issues)) {
                 continue;
+            }
+
+            $versions = null;
+            if (config('warden.audits.composer.upgrade_guidance', false) === true && $guidance->validPackageName($package)
+                && microtime(true) < $deadline) {
+                try {
+                    $process = $this->createProcess([
+                        'composer', 'show', '--all', '--format=json', '--no-interaction', '--no-plugins', '--no-scripts', '--', $package,
+                    ], max(1, (int) ceil(min($deadline - microtime(true), 30))));
+                    $process->run();
+                    $metadata = json_decode($process->getOutput(), true, 512, JSON_THROW_ON_ERROR);
+                    if ($process->isSuccessful() && is_array($metadata) && ($metadata['name'] ?? null) === $package && is_array($metadata['versions'] ?? null)) {
+                        $versions = $metadata['versions'];
+                    }
+                } catch (Throwable) {
+                    // Optional registry evidence must never conceal an advisory.
+                }
             }
 
             foreach ($issues as $issue) {
@@ -104,19 +125,18 @@ class ComposerAuditService implements AuditServiceInterface
 
                 $advisoryId = $this->stringValue($issue['advisoryId'] ?? $issue['cve'] ?? null) ?? 'unknown';
                 $reference = $this->stringValue($issue['link'] ?? $issue['url'] ?? $issue['cve'] ?? null);
+                $upgrade = $guidance->forAdvisory($package, $issue, $issues, $versions);
                 $findings[] = new Finding(
                     id: 'composer.advisory.' . strtolower($advisoryId),
                     source: $this->getName(),
                     title: $this->stringValue($issue['title'] ?? null) ?? 'Dependency security advisory',
                     severity: Severity::fromScannerValue($issue['severity'] ?? null),
                     description: sprintf('%s is affected by advisory %s.', $package, $advisoryId),
-                    remediation: 'Upgrade the package to a version outside the affected range.',
+                    remediation: $upgrade['remediation'],
                     package: $package,
                     reference: $reference,
                     path: 'composer.lock',
-                    metadata: array_filter([
-                        'affected_versions' => $this->stringValue($issue['affectedVersions'] ?? null),
-                    ], static fn (mixed $value): bool => $value !== null),
+                    metadata: $upgrade['metadata'],
                 );
             }
         }

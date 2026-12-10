@@ -55,6 +55,8 @@ php artisan warden:init --ci=github
 
 ### CI usage
 
+For PR comparisons, pre-install inspection, authorization review, upgrade guidance and JavaScript package-manager support, see the [developer security workflow](docs/developer-security-workflow.md).
+
 The default command uses the CI profile, audits production dependencies, reports every finding, and fails on low severity or higher:
 
 ```bash
@@ -108,15 +110,16 @@ CI environment variables do not disable production checks. Use `--profile=produc
 
 - `supply-chain`: lockfile presence/synchronization, secure Composer repositories, plugin allow-listing, and JavaScript lockfile support
 - `composer`: Composer advisories, malware, and abandoned production packages from `composer.lock`
-- `npm`: npm advisories from `package-lock.json` or `npm-shrinkwrap.json`, auto-detected without a flag; shrinkwrap takes precedence when both exist and report locations identify the selected lockfile
+- `npm`: native npm, pnpm or Bun advisories, auto-detected from the declared package manager and lockfile; npm shrinkwrap takes precedence over package-lock, and report locations identify the selected lockfile. The audit ID remains `npm` for compatibility.
 - `laravel-config`: tracked `.env` detection and production application/session/tooling rules
 - `platform`: offline PHP and Laravel support-window enforcement, including Composer's exact platform target
 - `source`: parser-backed PHP taint analysis, Blade review, and redacted credential detection
+- `authorization`: explicit protected-route middleware requirements, sensitive controller authorization, request mass assignment and broad token abilities, with advisory treatment of uncertain boundaries
 - `storage`: production-only operational warnings; these do not fail the security gate
 
 Deployment checks use Laravel's configured storage, bootstrap, and environment file paths, including custom environment filenames. Findings show paths relative to the application root when possible and absolute paths for external locations. The Git tracking check inspects the configured environment file only when it is inside the application repository.
 
-Yarn, pnpm, and Bun lockfiles are detected but are not yet parsed. Warden reports the limitation so the package-manager-native audit can be added as a separate CI step.
+Modern pnpm and text Bun lockfiles are supported alongside npm. Install the selected package manager in CI. Unsupported formats (including Yarn and binary Bun locks), missing tools and unverifiable workspace/resolver synchronization produce explicit incomplete-scan errors. See the [coverage details](docs/developer-security-workflow.md#audit-javascript-dependencies).
 
 ### Source security model
 

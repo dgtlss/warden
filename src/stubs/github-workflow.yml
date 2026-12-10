@@ -4,9 +4,13 @@ on:
   push:
     branches: [main, master]
   pull_request:
+  schedule:
+    - cron: '23 6 * * *'
+  workflow_dispatch:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   warden:
@@ -31,8 +35,37 @@ jobs:
       - name: Install development dependencies
         run: composer install --prefer-dist --no-progress --no-interaction
 
+      - name: Restore trusted base report for PR comparison
+        id: base_report
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Only a push run in this repository at the exact PR base is eligible.
+          run_id="$(gh run list --workflow warden.yml --event push --commit "$BASE_SHA" --limit 10 --json databaseId,status --jq '[.[] | select(.status == "completed")][0].databaseId // empty')"
+          if [ -z "$run_id" ]; then
+            echo 'No completed base scan is available; the full security gate will apply.'
+            exit 0
+          fi
+          base_directory="$(mktemp -d "$RUNNER_TEMP/warden-base.XXXXXX")"
+          gh run download "$run_id" --name warden-reports --dir "$base_directory"
+          test -s "$base_directory/warden.json"
+          printf 'path=%s\n' "$base_directory/warden.json" >> "$GITHUB_OUTPUT"
+
       - name: Run Warden
-        run: php artisan warden:audit --format=github --report=json-v2.1:warden.json --report=sarif:warden.sarif --report=junit:warden-junit.xml
+        env:
+          WARDEN_BASE_REPORT: ${{ steps.base_report.outputs.path }}
+        shell: bash
+        run: |
+          args=()
+          if [ -n "$WARDEN_BASE_REPORT" ]; then
+            args+=("--compare-to=$WARDEN_BASE_REPORT" --only-new --comparison-output=warden-comparison.json)
+          fi
+          php artisan warden:audit --format=github --report=json-v2.1:warden.json --report=sarif:warden.sarif --report=junit:warden-junit.xml "${args[@]}"
 
       - name: Retain Warden reports
         if: always()
@@ -43,6 +76,7 @@ jobs:
             warden.json
             warden.sarif
             warden-junit.xml
+            warden-comparison.json
           retention-days: 14
 
       - name: Warden summary
@@ -50,6 +84,7 @@ jobs:
         shell: bash
         run: |
           php -r '$p = "warden.json"; if (!is_file($p)) { echo "Warden: report unavailable; inspect the job log.\n"; exit; } $r = json_decode(file_get_contents($p), true, 512, JSON_THROW_ON_ERROR); printf("## Warden\nStatus: %s; gate exit: %s\n\n%d blocking, %d advisory, %d errors. See annotations and retained reports.\n", $r["run"]["status"], $r["gate"]["exit_code"] ?? "unavailable (legacy report)", $r["summary"]["blocking"], $r["summary"]["advisory"], $r["summary"]["errors"]);' >> "$GITHUB_STEP_SUMMARY"
+          php -r 'if (!is_file("warden-comparison.json")) { exit; } $c = json_decode(file_get_contents("warden-comparison.json"), true, 512, JSON_THROW_ON_ERROR); if (($c["status"] ?? null) !== "completed") { echo "\nComparison incomplete; inspect the full report.\n"; exit; } printf("\nPR comparison: %d introduced, %d existing, %d resolved. Gate: %s.\n", $c["summary"]["introduced"], $c["summary"]["existing"], $c["summary"]["resolved"], $c["gate"]["mode"]);' >> "$GITHUB_STEP_SUMMARY"
 
       # Optional: enable the repository variable WARDEN_CODE_SCANNING and grant
       # this job security-events: write after reviewing your repository policy.
