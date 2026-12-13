@@ -5,15 +5,14 @@ declare(strict_types=1);
 namespace Dgtlss\Warden\Services;
 
 use Dgtlss\Warden\Contracts\ReportNotificationChannel;
-use Dgtlss\Warden\Notifications\Channels\DiscordChannel;
-use Dgtlss\Warden\Notifications\Channels\EmailChannel;
-use Dgtlss\Warden\Notifications\Channels\SlackChannel;
-use Dgtlss\Warden\Notifications\Channels\TeamsChannel;
 use Dgtlss\Warden\ValueObjects\AuditReport;
 use Throwable;
 
 final class NotificationDispatcher
 {
+    /** @param iterable<callable(): ReportNotificationChannel>|null $factories */
+    public function __construct(private readonly ?iterable $factories = null) {}
+
     /** @return list<string> Non-gating delivery warnings. */
     public function send(AuditReport $auditReport, bool $onlyOnFindings = false): array
     {
@@ -30,25 +29,32 @@ final class NotificationDispatcher
             return [];
         }
 
-        $warnings = [];
-        foreach ($this->channels() as $reportNotificationChannel) {
-            if (!$reportNotificationChannel->isConfigured()) {
-                continue;
-            }
-
-            try {
-                $reportNotificationChannel->sendReport($auditReport);
-            } catch (Throwable $throwable) {
-                $warnings[] = sprintf('%s notification failed: %s', $reportNotificationChannel->getName(), $throwable->getMessage());
-            }
+        try {
+            return $this->dispatch($auditReport);
+        } catch (Throwable $throwable) {
+            return ['Notification setup failed: ' . $throwable->getMessage()];
         }
-
-        return $warnings;
     }
 
-    /** @return list<ReportNotificationChannel> */
-    private function channels(): array
+    /** @return list<string> */
+    private function dispatch(AuditReport $auditReport): array
     {
-        return [new SlackChannel(), new DiscordChannel(), new TeamsChannel(), new EmailChannel()];
+        $warnings = [];
+        foreach ($this->factories ?? app()->tagged('warden.notification-factories') as $factory) {
+            $name = 'Channel';
+            try {
+                $channel = $factory();
+                if (!$channel instanceof ReportNotificationChannel) {
+                    throw new \UnexpectedValueException('Invalid notification channel.');
+                }
+                $name = $channel->getName();
+                if ($channel->isConfigured()) {
+                    $channel->sendReport($auditReport);
+                }
+            } catch (Throwable $throwable) {
+                $warnings[] = sprintf('%s notification failed: %s', $name, $throwable->getMessage());
+            }
+        }
+        return $warnings;
     }
 }

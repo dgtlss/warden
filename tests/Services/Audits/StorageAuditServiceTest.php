@@ -82,7 +82,7 @@ final class StorageAuditServiceTest extends TestCase
 
         self::assertCount(1, $auditResult->findings);
         self::assertSame('deployment.path.world-writable', $auditResult->findings[0]->id);
-        self::assertSame(storage_path('logs'), $auditResult->findings[0]->path);
+        self::assertSame(realpath(storage_path('logs')), $auditResult->findings[0]->path);
         self::assertFalse($auditResult->findings[0]->blocking);
     }
 
@@ -110,7 +110,7 @@ final class StorageAuditServiceTest extends TestCase
 
         self::assertCount(1, $auditResult->findings);
         self::assertSame('deployment.env.permissions', $auditResult->findings[0]->id);
-        self::assertSame($this->app->environmentFilePath(), $auditResult->findings[0]->path);
+        self::assertSame(realpath($this->app->environmentFilePath()), $auditResult->findings[0]->path);
     }
 
     public function testUnusedDefaultEnvironmentFileIsNotAudited(): void

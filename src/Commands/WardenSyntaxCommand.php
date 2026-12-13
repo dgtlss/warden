@@ -21,7 +21,13 @@ final class WardenSyntaxCommand extends Command
 
     public function handle(): int
     {
-        $auditResult = $this->phpSyntaxAuditService->run(new AuditContext(profile: 'ci', scope: 'all'));
+        try {
+            $timeout = AuditSelection::timeout();
+        } catch (\InvalidArgumentException $invalidArgumentException) {
+            $this->error($invalidArgumentException->getMessage());
+            return 2;
+        }
+        $auditResult = $this->phpSyntaxAuditService->run(new AuditContext(profile: 'ci', scope: 'all', timeout: $timeout));
         foreach ($auditResult->findings as $finding) {
             $this->error(sprintf('%s: %s', $finding->path ?? 'unknown', $finding->description));
         }

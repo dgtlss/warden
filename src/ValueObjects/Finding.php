@@ -10,6 +10,8 @@ use JsonSerializable;
 
 final readonly class Finding implements JsonSerializable
 {
+    private string $hash;
+
     /** @param array<string, scalar|null> $metadata */
     public function __construct(
         public string $id,
@@ -37,17 +39,24 @@ final readonly class Finding implements JsonSerializable
         if ($this->identity === '') {
             throw new InvalidArgumentException('A finding identity cannot be empty.');
         }
+        $this->hash = $this->fingerprintForPath($this->path);
     }
 
-    public function fingerprint(): string
+    /** @internal Also used to match legacy source paths during baseline migration. */
+    public function fingerprintForPath(?string $path): string
     {
         return hash('sha256', implode('|', [
             $this->id,
             $this->package ?? '',
             $this->reference ?? '',
-            $this->path ?? '',
+            $path ?? '',
             $this->identity ?? (string) ($this->line ?? ''),
         ]));
+    }
+
+    public function fingerprint(): string
+    {
+        return $this->hash;
     }
 
     public function withBlocking(bool $blocking): self

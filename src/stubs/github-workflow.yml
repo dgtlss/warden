@@ -32,6 +32,16 @@ jobs:
           path: ~/.composer/cache
           key: composer-${{ runner.os }}-${{ hashFiles('composer.lock') }}
 
+      - name: Prepare JavaScript audit tools
+        run: |
+          if [ -f pnpm-lock.yaml ]; then (cd /tmp && npm install --global --ignore-scripts --no-audit pnpm@10.33.2); fi
+          if [ -f yarn.lock ]; then (cd /tmp && npm install --global --ignore-scripts --no-audit @yarnpkg/cli-dist@4.9.2); fi
+          if [ -f bun.lock ]; then (cd /tmp && npm install --global --no-audit bun@1.3.14); fi
+          if [ -f package-lock.json ] || [ -f npm-shrinkwrap.json ]; then npm --version; fi
+          if [ -f pnpm-lock.yaml ]; then (cd /tmp && COREPACK_ENABLE_NETWORK=0 pnpm --version); fi
+          if [ -f yarn.lock ]; then (cd /tmp && COREPACK_ENABLE_NETWORK=0 yarn --version); fi
+          if [ -f bun.lock ]; then (cd /tmp && COREPACK_ENABLE_NETWORK=0 bun --version); fi
+
       - name: Install development dependencies
         run: composer install --prefer-dist --no-progress --no-interaction
 
@@ -57,15 +67,17 @@ jobs:
           printf 'path=%s\n' "$base_directory/warden.json" >> "$GITHUB_OUTPUT"
 
       - name: Run Warden
+        id: audit
         env:
           WARDEN_BASE_REPORT: ${{ steps.base_report.outputs.path }}
         shell: bash
         run: |
+          rm -f warden-summary.md
           args=()
           if [ -n "$WARDEN_BASE_REPORT" ]; then
-            args+=("--compare-to=$WARDEN_BASE_REPORT" --only-new --comparison-output=warden-comparison.json)
+            args+=("--compare-to=$WARDEN_BASE_REPORT" --only-new --comparison-version=2 --comparison-output=warden-comparison.json)
           fi
-          php artisan warden:audit --format=github --report=json-v2.1:warden.json --report=sarif:warden.sarif --report=junit:warden-junit.xml "${args[@]}"
+          php artisan warden:audit --format=github --report=markdown:warden-summary.md --report=json-v2.1:warden.json --report=sarif:warden.sarif --report=junit:warden-junit.xml --report=html:warden.html "${args[@]}"
 
       - name: Retain Warden reports
         if: always()
@@ -74,17 +86,23 @@ jobs:
           name: warden-reports
           path: |
             warden.json
+            warden.html
+            warden-summary.md
             warden.sarif
             warden-junit.xml
             warden-comparison.json
           retention-days: 14
 
       - name: Warden summary
-        if: always()
+        if: always() && steps.audit.outcome != 'skipped'
         shell: bash
         run: |
+          if [ -s warden-summary.md ]; then
+            cat warden-summary.md >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           php -r '$p = "warden.json"; if (!is_file($p)) { echo "Warden: report unavailable; inspect the job log.\n"; exit; } $r = json_decode(file_get_contents($p), true, 512, JSON_THROW_ON_ERROR); printf("## Warden\nStatus: %s; gate exit: %s\n\n%d blocking, %d advisory, %d errors. See annotations and retained reports.\n", $r["run"]["status"], $r["gate"]["exit_code"] ?? "unavailable (legacy report)", $r["summary"]["blocking"], $r["summary"]["advisory"], $r["summary"]["errors"]);' >> "$GITHUB_STEP_SUMMARY"
-          php -r 'if (!is_file("warden-comparison.json")) { exit; } $c = json_decode(file_get_contents("warden-comparison.json"), true, 512, JSON_THROW_ON_ERROR); if (($c["status"] ?? null) !== "completed") { echo "\nComparison incomplete; inspect the full report.\n"; exit; } printf("\nPR comparison: %d introduced, %d existing, %d resolved. Gate: %s.\n", $c["summary"]["introduced"], $c["summary"]["existing"], $c["summary"]["resolved"], $c["gate"]["mode"]);' >> "$GITHUB_STEP_SUMMARY"
+          php -r 'if (!is_file("warden-comparison.json")) { exit; } $c = json_decode(file_get_contents("warden-comparison.json"), true, 512, JSON_THROW_ON_ERROR); if (($c["status"] ?? null) !== "completed") { echo "\nComparison incomplete; inspect the full report.\n"; exit; } printf("\nPR comparison: %d introduced, %d existing, %d resolved. Gate: %s.\n", $c["summary"]["introduced"], $c["summary"]["existing"], $c["summary"]["resolved"], $c["gate"]["mode"]); if (isset($c["summary"]["suppressed"])) { printf("%d suppressed, %d escalated, %d reactivated.\n", $c["summary"]["suppressed"], $c["summary"]["escalated"], $c["summary"]["reactivated"]); }' >> "$GITHUB_STEP_SUMMARY"
 
       # Optional: enable the repository variable WARDEN_CODE_SCANNING and grant
       # this job security-events: write after reviewing your repository policy.

@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Dgtlss\Warden\Notifications\Channels;
 
 use Dgtlss\Warden\Contracts\ReportNotificationChannel;
@@ -36,11 +38,11 @@ class DiscordChannel implements ReportNotificationChannel
 
         $appName = config('warden.app_name', 'Application');
         $embeds = $this->buildFindingsEmbeds($findings);
-        
+
         if ($this->webhookUrl === null) {
             return;
         }
-        
+
         Http::post($this->webhookUrl, [
             'username' => 'Warden Security',
             'avatar_url' => 'https://raw.githubusercontent.com/dgtlss/warden/main/public/warden-logo.png',
@@ -58,11 +60,11 @@ class DiscordChannel implements ReportNotificationChannel
 
         $appName = config('warden.app_name', 'Application');
         $embed = $this->buildAbandonedPackagesEmbed($abandonedPackages);
-        
+
         if ($this->webhookUrl === null) {
             return;
         }
-        
+
         Http::post($this->webhookUrl, [
             'username' => 'Warden Security',
             'avatar_url' => 'https://raw.githubusercontent.com/dgtlss/warden/main/public/warden-logo.png',
@@ -158,19 +160,19 @@ class DiscordChannel implements ReportNotificationChannel
     protected function buildAbandonedPackagesEmbed(array $abandonedPackages): array
     {
         $fields = [];
-        
+
         foreach (array_slice($abandonedPackages, 0, 20) as $package) {
-            $value = $package['replacement'] 
+            $value = $package['replacement']
                 ? sprintf('Recommended: `%s`', $package['replacement'])
                 : 'No replacement suggested';
-                
+
             $fields[] = [
                 'name' => $package['package'],
                 'value' => $value,
                 'inline' => true
             ];
         }
-        
+
         if (count($abandonedPackages) > 20) {
             $fields[] = [
                 'name' => '➕ More',
@@ -178,9 +180,9 @@ class DiscordChannel implements ReportNotificationChannel
                 'inline' => false
             ];
         }
-        
+
         $appName = config('warden.app_name', 'Application');
-        
+
         return [
             'title' => sprintf('⚠️ [%s] Abandoned Packages Found', $appName),
             'description' => 'The following packages are no longer maintained and may contain unpatched vulnerabilities.',

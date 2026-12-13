@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Dgtlss\Warden\Services;
 
+use Dgtlss\Warden\Enums\ComparisonStatus;
 use Dgtlss\Warden\Enums\Severity;
 use Dgtlss\Warden\ValueObjects\AuditReport;
 use InvalidArgumentException;
@@ -45,9 +46,24 @@ final class ReportComparisonService
      * @param array<string, mixed> $base
      * @return array<string, mixed>
      */
-    public function compare(array $base, AuditReport $current): array
+    public function compare(array $base, AuditReport $current, bool $extended = false): array
     {
         $head = json_decode(json_encode($current, JSON_THROW_ON_ERROR), true, flags: JSON_THROW_ON_ERROR);
+        if ($current->context->files !== null) {
+            throw new InvalidArgumentException('Partial scans cannot be compared.');
+        }
+        return $this->compareReports($base, $head, $extended);
+    }
+
+    /**
+     * Compare two complete reports, including historical pairs read from disk.
+     *
+     * @param array<string, mixed> $base
+     * @param array<string, mixed> $head
+     * @return array<string, mixed>
+     */
+    public function compareReports(array $base, array $head, bool $extended): array
+    {
         $this->assertComplete($base);
         $this->assertComplete($head);
         foreach (['profile', 'scope'] as $key) {
@@ -72,7 +88,17 @@ final class ReportComparisonService
         foreach ($base['findings'] as $finding) {
             $before[$finding['fingerprint']][] = $finding;
         }
-
+        $newlySuppressed = [];
+        $reactivated = [];
+        $escalated = [];
+        $ignoredBefore = array_count_values(array_column($base['ignored_findings'] ?? [], 'fingerprint'));
+        $ignoredNow = array_count_values(array_column($head['ignored_findings'], 'fingerprint'));
+        // A continuing exception cannot also account for a new suppression or reactivation.
+        foreach (array_intersect_key($ignoredBefore, $ignoredNow) as $key => $count) {
+            $unchanged = min($count, $ignoredNow[$key]);
+            $ignoredBefore[$key] -= $unchanged;
+            $ignoredNow[$key] -= $unchanged;
+        }
         $introduced = [];
         $existing = [];
         $matched = [];
@@ -91,26 +117,48 @@ final class ReportComparisonService
             $previous = $matched[$index] ?? (isset($before[$fingerprint]) ? array_shift($before[$fingerprint]) : null);
             if ($previous === null || (!$previous['blocking'] && $finding['blocking'])
                 || Severity::from($finding['severity'])->weight() > Severity::from($previous['severity'])->weight()) {
-                $introduced[] = $finding;
+                if ($extended && $previous !== null) {
+                    $escalated[] = $finding;
+                } elseif ($extended && ($ignoredBefore[$fingerprint] ?? 0) > 0) {
+                    $reactivated[] = $finding;
+                    $ignoredBefore[$fingerprint]--;
+                } else {
+                    $introduced[] = $finding;
+                }
             } else {
                 $existing[] = $finding;
             }
         }
 
         $resolved = [];
-        foreach ($before as $remaining) {
-            array_push($resolved, ...$remaining);
+        foreach ($before as $fingerprint => $remaining) {
+            foreach ($remaining as $finding) {
+                if (($ignoredNow[$fingerprint] ?? 0) > 0) {
+                    $newlySuppressed[] = $finding;
+                    $ignoredNow[$fingerprint]--;
+                } else {
+                    $resolved[] = $finding;
+                }
+            }
         }
 
-        return [
+        $result = [
             'schema_version' => '1.0.0',
             'kind' => 'warden-comparison',
-            'status' => 'completed',
+            'status' => ComparisonStatus::Completed->value,
             'summary' => ['introduced' => count($introduced), 'existing' => count($existing), 'resolved' => count($resolved)],
             'introduced' => $introduced,
             'existing' => $existing,
             'resolved' => $resolved,
         ];
+        if ($extended) {
+            $result['schema_version'] = '2.0.0';
+            foreach (['suppressed' => $newlySuppressed, 'reactivated' => $reactivated, 'escalated' => $escalated] as $key => $items) {
+                $result[$key] = $items;
+                $result['summary'][$key] = count($items);
+            }
+        }
+        return $result;
     }
 
     /** @param array<string, mixed> $report */
@@ -144,7 +192,7 @@ final class ReportComparisonService
     public function applyGate(AuditReport $current, array $comparison): AuditReport
     {
         $remaining = [];
-        foreach ($comparison['introduced'] as $finding) {
+        foreach ([...$comparison['introduced'], ...($comparison['reactivated'] ?? []), ...($comparison['escalated'] ?? [])] as $finding) {
             $key = hash('sha256', json_encode($finding, JSON_THROW_ON_ERROR));
             $remaining[$key] = ($remaining[$key] ?? 0) + 1;
         }

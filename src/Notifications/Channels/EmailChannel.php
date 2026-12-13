@@ -1,12 +1,14 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Dgtlss\Warden\Notifications\Channels;
 
+use Carbon\Carbon;
 use Dgtlss\Warden\Contracts\ReportNotificationChannel;
 use Dgtlss\Warden\Notifications\ReportMessage;
 use Dgtlss\Warden\ValueObjects\AuditReport;
 use Illuminate\Support\Facades\Mail;
-use Carbon\Carbon;
 
 class EmailChannel implements ReportNotificationChannel
 {
@@ -192,8 +194,8 @@ class EmailChannel implements ReportNotificationChannel
             default => '⚪'
         };
 
-        return sprintf('%s [%s] Warden Security Alert: %d ', $emoji, $appName, $count) . 
-               ($count === 1 ? 'vulnerability' : 'vulnerabilities') . 
+        return sprintf('%s [%s] Warden Security Alert: %d ', $emoji, $appName, $count) .
+               ($count === 1 ? 'vulnerability' : 'vulnerabilities') .
                sprintf(' found (%s severity)', $highestSeverity);
     }
 
@@ -202,7 +204,7 @@ class EmailChannel implements ReportNotificationChannel
     {
         $appName = config('warden.app_name', 'Application');
         $count = count($abandonedPackages);
-        return sprintf('⚠️ [%s] Warden Alert: %d abandoned ', $appName, $count) . 
-               ($count === 1 ? 'package' : 'packages') . " detected";
+        return sprintf('⚠️ [%s] Warden Alert: %d abandoned ', $appName, $count) .
+               ($count === 1 ? 'package' : 'packages') . ' detected';
     }
 }

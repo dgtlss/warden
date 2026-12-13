@@ -44,14 +44,16 @@ Warden targets PHP 8.3–8.5 and Laravel 12–13. New behavior must work across 
 - Follow the existing code style and conventions
 - Update documentation as needed
 - Add tests for new features
-- Ensure `composer test`, `composer phpstan`, `composer rector`, and `composer validate --strict` pass
+- Ensure `composer test`, `composer phpstan`, `composer rector`, `composer pint`, and `composer validate --strict` pass
 - Preserve the documented exit-code and machine-report contracts
 - Use stable finding IDs and include remediation for every new rule
 - Keep pull requests focused - one feature/fix per PR
 
+Use `composer benchmark` for a local performance sample and `composer mutations` for the targeted regression checks. Pint checks `src` and `tools`. The fixture application under `tests/Fixtures/application` has a reference report in `tests/Fixtures/application-report.json`. Review changes to the fingerprints and coverage before updating it. When changing built-in rules, refresh the table in `docs/rules.md` with `vendor/bin/testbench warden:rules --markdown`.
+
 #### Releases
 
-Composer derives the package version from Git tags. Prepare release notes in `docs/releases/vX.Y.Z.md` and update the version displayed by the console and GitLab reporters. Report schema versions are managed separately.
+Composer derives the package version from Git tags. Prepare release notes in `docs/releases/vX.Y.Z.md`. The reporters read Composer version metadata. Report schema versions are managed separately.
 
 Merge the release preparation changes into `main` and wait for its full Tests workflow to pass. Tag that exact commit as `vX.Y.Z` and push the tag. The Release workflow verifies the commit's CI result and publishes a GitHub release using the committed notes.
 

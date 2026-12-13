@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Dgtlss\Warden\Services;
 
 use Carbon\CarbonImmutable;
+use Dgtlss\Warden\Support\Paths;
 use Dgtlss\Warden\ValueObjects\AuditError;
 use Dgtlss\Warden\ValueObjects\AuditReport;
 use Dgtlss\Warden\ValueObjects\AuditResult;
@@ -14,6 +15,34 @@ use Throwable;
 
 final class SuppressionService
 {
+    /** @param array<mixed> $entries
+     * @return list<AuditError>
+     */
+    public function baselineErrors(array $entries): array
+    {
+        return $this->validateRules($entries, CarbonImmutable::now(), 'baseline', true)[1];
+    }
+
+    /** @return list<string> */
+    public function fingerprints(Finding $finding): array
+    {
+        $hashes = [$finding->fingerprint()];
+        if ($finding->source !== 'source' || $finding->path === null || !str_starts_with($finding->id, 'source.')) {
+            return $hashes;
+        }
+
+        // Warden 2.3 derived this path from the physical file and the logical app root.
+        $real = realpath(base_path($finding->path));
+        if ($real !== false) {
+            $legacy = ltrim(str_replace(base_path(), '', $real), DIRECTORY_SEPARATOR);
+            if ($legacy !== $finding->path) {
+                $hashes[] = $finding->fingerprintForPath($legacy);
+            }
+        }
+
+        return $hashes;
+    }
+
     /** @return list<AuditError> */
     public function errors(bool $includeBaseline = true, ?CarbonImmutable $now = null): array
     {
@@ -63,12 +92,13 @@ final class SuppressionService
      */
     private function isIgnored(Finding $finding, array $rules): bool
     {
+        $hashes = null;
         foreach ($rules as $rule) {
             if ($rule['id'] !== $finding->id) {
                 continue;
             }
 
-            if ($rule['fingerprint'] === null || hash_equals($rule['fingerprint'], $finding->fingerprint())) {
+            if ($rule['fingerprint'] === null || in_array($rule['fingerprint'], $hashes ??= $this->fingerprints($finding), true)) {
                 return true;
             }
         }
@@ -94,13 +124,16 @@ final class SuppressionService
      */
     private function baselineRules(CarbonImmutable $now): array
     {
-        $configuredPath = (string) config('warden.baseline.file', 'warden-baseline.json');
-        $path = str_starts_with($configuredPath, DIRECTORY_SEPARATOR) ? $configuredPath : base_path($configuredPath);
-        if (!is_file($path)) {
+        $configuredPath = config('warden.baseline.file', 'warden-baseline.json');
+        if (!is_string($configuredPath) || trim($configuredPath) === '' || str_contains($configuredPath, "\0")) {
+            return [[], [new AuditError('baseline', 'baseline_invalid', 'warden.baseline.file must be a non-empty file path.')]];
+        }
+        $path = Paths::application($configuredPath);
+        if (!file_exists($path) && !is_link($path)) {
             return [[], []];
         }
 
-        $contents = file_get_contents($path);
+        $contents = is_file($path) ? @file_get_contents($path) : false;
         if (!is_string($contents)) {
             return [[], [new AuditError('baseline', 'baseline_unreadable', 'The Warden baseline could not be read.')]];
         }
@@ -111,7 +144,7 @@ final class SuppressionService
             return [[], [new AuditError('baseline', 'baseline_invalid', $jsonException->getMessage())]];
         }
 
-        if (!is_array($decoded) || ($decoded['schema_version'] ?? null) !== '1.0.0' || !is_array($decoded['findings'] ?? null)) {
+        if (!is_array($decoded) || ($decoded['schema_version'] ?? null) !== '1.0.0' || !is_array($decoded['findings'] ?? null) || !array_is_list($decoded['findings'])) {
             return [[], [new AuditError('baseline', 'baseline_invalid', 'The Warden baseline has an unsupported schema.')]];
         }
 

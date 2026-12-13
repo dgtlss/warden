@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Dgtlss\Warden\Notifications\Channels;
 
 use Dgtlss\Warden\Contracts\ReportNotificationChannel;
@@ -56,11 +58,11 @@ class TeamsChannel implements ReportNotificationChannel
         }
 
         $card = $this->buildFindingsCard($findings);
-        
+
         if ($this->webhookUrl === null) {
             return;
         }
-        
+
         Http::post($this->webhookUrl, $card)->throw();
     }
 
@@ -72,11 +74,11 @@ class TeamsChannel implements ReportNotificationChannel
         }
 
         $card = $this->buildAbandonedPackagesCard($abandonedPackages);
-        
+
         if ($this->webhookUrl === null) {
             return;
         }
-        
+
         Http::post($this->webhookUrl, $card)->throw();
     }
 
@@ -100,7 +102,7 @@ class TeamsChannel implements ReportNotificationChannel
         $totalFindings = count($findings);
         $severityCounts = $this->getSeverityCounts($findings);
         $highestSeverity = $this->getHighestSeverity($findings);
-        
+
         if ($totalFindings === 0) {
             return $this->buildSuccessCard();
         }
@@ -230,7 +232,7 @@ class TeamsChannel implements ReportNotificationChannel
     protected function buildSuccessCard(): array
     {
         $appName = config('warden.app_name', 'Application');
-        
+
         return [
             '@type' => 'MessageCard',
             '@context' => 'http://schema.org/extensions',
@@ -266,7 +268,7 @@ class TeamsChannel implements ReportNotificationChannel
     protected function generateSummary(array $findings, array $severityCounts): string
     {
         $criticalAndHigh = $severityCounts['critical'] + $severityCounts['high'];
-        
+
         if ($criticalAndHigh > 0) {
             return $criticalAndHigh . ' critical/high severity vulnerabilities require immediate attention';
         }

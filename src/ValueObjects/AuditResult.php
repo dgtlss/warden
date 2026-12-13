@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Dgtlss\Warden\ValueObjects;
 
+use Dgtlss\Warden\Enums\AuditStatus;
 use JsonSerializable;
 
 final readonly class AuditResult implements JsonSerializable
@@ -54,7 +55,7 @@ final readonly class AuditResult implements JsonSerializable
     {
         return [
             'id' => $this->audit,
-            'status' => $this->succeeded() ? 'completed' : 'failed',
+            'status' => ($this->succeeded() ? AuditStatus::Completed : AuditStatus::Failed)->value,
             'duration_ms' => round($this->durationMs, 1),
             'findings' => count($this->findings),
             'errors' => $this->errors,

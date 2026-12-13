@@ -1,0 +1,16 @@
+{
+    "preset": "empty",
+    "rules": {
+        "no_unused_imports": true,
+        "ordered_imports": {"sort_algorithm": "alpha"},
+        "no_trailing_whitespace": true,
+        "no_whitespace_in_blank_line": true,
+        "single_blank_line_at_eof": true,
+        "single_quote": true,
+        "concat_space": {"spacing": "one"},
+        "array_syntax": {"syntax": "short"},
+        "method_argument_space": {"on_multiline": "ignore"},
+        "binary_operator_spaces": {"default": "single_space"},
+        "control_structure_braces": true
+    }
+}

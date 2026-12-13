@@ -1,4 +1,9 @@
-<h1 align="center">Warden</h1>
+<h1 align="center">
+    <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="resources/brand/warden-logo-on-dark.svg">
+        <img src="resources/brand/warden-logo-on-light.svg" width="326" alt="Warden">
+    </picture>
+</h1>
 
 <p align="center">A deterministic security gate for Laravel CI and deployment pipelines.</p>
 
@@ -13,6 +18,8 @@
 
 ## Introduction
 
+[Read the Warden documentation](https://docs.wardenci.com/) · [CLI reference](https://docs.wardenci.com/commands/) · [Rule catalogue](https://docs.wardenci.com/rules/)
+
 Warden audits locked production dependencies, supply-chain configuration, and high-confidence Laravel production settings without becoming part of the deployed application.
 
 Warden is free, MIT-licensed and independently maintained. If it protects your pipelines, please consider [sponsoring its development](https://github.com/sponsors/dgtlss).
@@ -22,7 +29,7 @@ Warden is free, MIT-licensed and independently maintained. If it protects your p
 - PHP 8.3–8.5
 - Laravel 12 or 13
 - Composer 2
-- npm only when a `package-lock.json` is present
+- The matching CLI for projects with a JavaScript lockfile (npm, pnpm, Bun or Yarn 4)
 
 ## Installation
 
@@ -52,6 +59,19 @@ php artisan warden:init --ci=github
 ```
 
 `warden:init` never overwrites an existing `config/warden.php` or root GitLab pipeline. `--force` may replace only Warden-owned generated CI files. Publishing with `vendor:publish --tag=warden-config` remains available for manual setups.
+
+### Review a scan
+
+```bash
+php artisan warden:doctor
+php artisan warden:audit --format=html --output-file=warden.html
+```
+
+Open `warden.html` in your browser. The offline report opens the first recommended fix and puts gate failures first. Select a severity in the chart, switch on **Fails gate**, or press `/` to search by rule, file, package or fingerprint. **Print report** includes every finding, even when filters are active. Keep report artifacts outside the public web root.
+
+![Sample Warden report showing a failed gate, severity breakdown, source locations and recommended fixes](docs/report.png)
+
+For quick feedback, run `warden:audit --changed` or `warden:audit --staged`. These are partial source scans. See the [developer commands](docs/local-workflows.md) for rule explanations, route inventory, exception reviews, history, trends and custom rules.
 
 ### CI usage
 
@@ -106,11 +126,30 @@ Machine formats never mix progress or diagnostic prose into stdout. Scanner fail
 
 CI environment variables do not disable production checks. Use `--profile=production` when the pipeline has loaded the intended deployment configuration.
 
+### Policy presets
+
+Choose a preset independently of the audit profile. The profile selects which checks run. The preset controls enforcement and the default failure threshold.
+
+| `--preset` | Policy | Default threshold |
+|---|---|---|
+| `standard` | Existing rule defaults | Low |
+| `strict` | Enforce all configurable built-in rules | Low |
+| `api` | Also enforce selected token, middleware, CORS and rate limit checks | Low |
+| `legacy` | Keep standard findings visible while gating high and critical issues | High |
+
+```bash
+php artisan warden:rules --preset=api --enforced
+php artisan warden:audit --profile=production --preset=api
+php artisan warden:audit --preset=legacy --fail-on=medium
+```
+
+The default is `standard`. Use `WARDEN_PRESET` with the bundled config or set `preset` in `config/warden.php`. An explicit `--preset` applies to one command. Individual `rule_overrides` and `--fail-on` take priority. Scan errors still return exit code 2. See [effective policy](docs/local-workflows.md#effective-policy) for the exact API rules.
+
 ### Built-in audits
 
 - `supply-chain`: lockfile presence/synchronization, secure Composer repositories, plugin allow-listing, and JavaScript lockfile support
 - `composer`: Composer advisories, malware, and abandoned production packages from `composer.lock`
-- `npm`: native npm, pnpm or Bun advisories, auto-detected from the declared package manager and lockfile; npm shrinkwrap takes precedence over package-lock, and report locations identify the selected lockfile. The audit ID remains `npm` for compatibility.
+- `npm`: native npm, pnpm, Bun or Yarn 4 advisories, auto-detected from the declared package manager and lockfile; npm shrinkwrap takes precedence over package-lock, and report locations identify the selected lockfile. The audit ID remains `npm` for compatibility.
 - `laravel-config`: tracked `.env` detection and production application/session/tooling rules
 - `platform`: offline PHP and Laravel support-window enforcement, including Composer's exact platform target
 - `source`: parser-backed PHP taint analysis, Blade review, and redacted credential detection
@@ -119,7 +158,7 @@ CI environment variables do not disable production checks. Use `--profile=produc
 
 Deployment checks use Laravel's configured storage, bootstrap, and environment file paths, including custom environment filenames. Findings show paths relative to the application root when possible and absolute paths for external locations. The Git tracking check inspects the configured environment file only when it is inside the application repository.
 
-Modern pnpm and text Bun lockfiles are supported alongside npm. Install the selected package manager in CI. Unsupported formats (including Yarn and binary Bun locks), missing tools and unverifiable workspace/resolver synchronization produce explicit incomplete-scan errors. Bun registry/configuration uncertainty and production locks with duplicate package names also return incomplete coverage. See the [coverage details](docs/developer-security-workflow.md#audit-javascript-dependencies).
+Install the selected package manager in CI. Unsupported formats (including classic Yarn and binary Bun locks), missing tools and unverifiable workspace/resolver synchronization produce explicit incomplete-scan errors. Bun registry/configuration uncertainty and production locks with duplicate package names also return incomplete coverage. See the [coverage details](docs/developer-security-workflow.md#audit-javascript-dependencies).
 
 ### Source security model
 
@@ -183,13 +222,15 @@ php artisan warden:baseline \
   --expires=2099-12-31
 ```
 
-This creates `warden-baseline.json`. Baseline generation refuses to write a file if any audit is incomplete.
+This creates `warden-baseline.json`. Baseline generation refuses to write a file if any audit is incomplete. Use `warden:baseline --status` to review matches, `--check` to check exception health in CI and `--prune --dry-run` to preview cleanup. See [reviewed exceptions](docs/local-workflows.md#reviewed-exceptions).
 
 ### Reports
 
 Warden supports:
 
 - `console`: readable terminal report
+- `markdown`: a concise pull request or merge request summary with gate status and change counts when a base report is available
+- `html`: standalone interactive report with light and dark themes, grouped remediation and a print layout
 - `json`: the unchanged 2.1-release JSON contract, with audits, blocking/advisory counts, findings, ignored findings, errors, and summary; validates against `resources/schemas/warden-report-2.0.0.json`
 - `json-v2.1`: explicitly selected extended JSON with gate and per-audit coverage fields; validates against `resources/schemas/warden-report-2.1.0.json`
 - `github`: GitHub Actions workflow annotations
@@ -203,12 +244,26 @@ Advisory findings render as notices in GitHub and skipped tests in JUnit. Blocki
 
 ```bash
 php artisan warden:audit --fail-on=high --format=github \
-  --report=json-v2.1:warden.json --report=sarif:warden.sarif --report=junit:warden.xml
+  --report=json-v2.1:warden.json --report=sarif:warden.sarif --report=junit:warden.xml --report=html:warden.html
 ```
 
-Generated GitHub and GitLab configurations explicitly select `json-v2.1` for `warden.json`. The GitHub summary reports an unavailable gate for legacy JSON instead of guessing an exit code. Generated GitHub workflows retain reports for 14 days, emit annotations, and write a concise job summary even after gate failure. SARIF upload is opt-in: after confirming code-scanning availability and policy, set repository variable `WARDEN_CODE_SCANNING=true` and add `security-events: write` to the generated job's permissions. Upload failure is non-gating; annotations and artifacts remain available. Fork PRs skip upload. Warden initialization does not change repository permissions, settings, or secrets.
+### Share a review
 
-Generated GitLab includes use the built-in `.pre` stage without replacing an existing `stages` list. Newly created root pipelines override Warden to the regular `test` stage so standalone pipelines run. Existing root pipelines remain untouched and must include `.gitlab/warden.yml`; a pipeline containing only `.pre`/`.post` jobs also needs a regular-stage job. The Composer Alpine image installs Node/npm only when an npm lockfile exists. JUnit, SARIF, JSON and the GitLab report are retained even on gate failure.
+```bash
+php artisan warden:audit --redact --format=html --output-file=warden-share.html
+php artisan warden:audit --compare-to=base.json --comparison-version=2 \
+  --format=markdown --output-file=warden-summary.md
+```
+
+`--redact` applies to **every output from that invocation**, including additional reports and comparison files. It removes project paths, package details, custom identifiers, original fingerprints and free-form evidence. It preserves the gate result. Redacted JSON has its own schema and cannot serve as a comparison base. Keep full reports private. [Review sharing and CI behavior](docs/local-workflows.md#sharing-reports).
+
+### CI integration
+
+New GitHub and GitLab templates generate `warden-summary.md` alongside the full reports. GitHub displays it in the job summary. GitLab links the artifacts from the merge request. Neither posts comments. Add `--report=markdown:warden-summary.md` to an existing audit command to opt in.
+
+New GitHub and GitLab configurations retain `warden.html` and explicitly select `json-v2.1` for `warden.json`. The GitHub summary reports an unavailable gate for legacy JSON instead of guessing an exit code. Generated GitHub workflows retain reports for 14 days, emit annotations, and write a concise job summary even after gate failure. SARIF upload is opt-in: after confirming code-scanning availability and policy, set repository variable `WARDEN_CODE_SCANNING=true` and add `security-events: write` to the generated job's permissions. Upload failure is non-gating; annotations and artifacts remain available. Fork PRs skip upload. Warden initialization does not change repository permissions, settings, or secrets.
+
+Generated GitLab includes use the built-in `.pre` stage without replacing an existing `stages` list. Newly created root pipelines override Warden to the regular `test` stage so standalone pipelines run. Existing root pipelines remain untouched and must include `.gitlab/warden.yml`; a pipeline containing only `.pre`/`.post` jobs also needs a regular-stage job. The Composer Alpine image sets up JavaScript tools according to the lockfile. HTML, JUnit, SARIF, JSON and the GitLab report are retained even on gate failure.
 
 ### Notifications
 
@@ -323,7 +378,7 @@ Sponsorship directly funds:
 
 - **Maintenance**: keeping pace with new PHP and Laravel releases, Composer and npm changes, and CI platform updates
 - **Advisory and rule coverage**: faster support for new advisory sources, supply-chain checks and source security rules
-- **New features**: additional lockfile formats such as Yarn, pnpm and Bun, more report formats, and better CI integrations
+- **New features**: wider workspace support, more report formats, and better CI integrations
 
 If Warden is part of your team's release process, [sponsoring on GitHub](https://github.com/sponsors/dgtlss) is the most direct way to keep it healthy. Company sponsors are very welcome. Starring the repository and reporting issues helps too.
 

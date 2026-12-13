@@ -5,7 +5,10 @@ declare(strict_types=1);
 namespace Dgtlss\Warden\Services\Audits;
 
 use Dgtlss\Warden\Contracts\AuditServiceInterface;
+use Dgtlss\Warden\Enums\DependencyScope;
+use Dgtlss\Warden\Enums\PackageManager;
 use Dgtlss\Warden\Enums\Severity;
+use Dgtlss\Warden\Services\Dependencies\YarnAudit;
 use Dgtlss\Warden\ValueObjects\AuditContext;
 use Dgtlss\Warden\ValueObjects\AuditResult;
 use Dgtlss\Warden\ValueObjects\Finding;
@@ -43,27 +46,7 @@ class NpmAuditService implements AuditServiceInterface
             return AuditResult::failed($this->getName(), 'missing_lockfile', sprintf('Commit a %s lockfile before auditing JavaScript dependencies.', $lock->manager));
         }
 
-        $command = [$lock->manager, 'audit', '--json'];
-        if ($lock->manager === 'npm') {
-            $command[] = '--package-lock-only';
-            $command[] = '--include=prod';
-            $command[] = '--include=optional';
-            $command[] = '--include=peer';
-        }
-
-        if ($lock->manager === 'pnpm') {
-            $command[] = '--config.ignore-pnpmfile=true';
-            // --only was removed in pnpm 12; the config override also resets pnpm 10's local selector.
-            array_push($command, ...($auditContext->scope === 'production'
-                ? ['--prod', '--dev=false', '--config.only=prod', '--optional']
-                : ['--prod=false', '--dev=false', '--config.only=null', '--optional']));
-            $command[] = '--audit-level=low';
-        } elseif ($auditContext->scope === 'production') {
-            $command[] = $lock->manager === 'npm' ? '--omit=dev' : '--prod';
-        } elseif ($lock->manager === 'npm') {
-            $command[] = '--include=dev';
-        }
-
+        $command = PackageManager::from($lock->manager)->auditCommand(DependencyScope::from($auditContext->scope));
         try {
             $process = $this->createProcess($command, $auditContext->timeout);
             $process->run();
@@ -75,6 +58,10 @@ class NpmAuditService implements AuditServiceInterface
 
         if (in_array($process->getExitCode(), [126, 127], true)) {
             return AuditResult::failed($this->getName(), 'scanner_unavailable', sprintf('%s could not be executed: %s', $lock->manager, trim($process->getErrorOutput())));
+        }
+
+        if ($lock->manager === 'yarn') {
+            return YarnAudit::result($process);
         }
 
         try {
@@ -119,6 +106,9 @@ class NpmAuditService implements AuditServiceInterface
     {
         $process = new Process($command, base_path(), [
             'COREPACK_ENABLE_NETWORK' => '0',
+            'YARN_IGNORE_PATH' => '1',
+            'YARN_ENABLE_TELEMETRY' => '0',
+            'YARN_ENABLE_SCRIPTS' => '0',
             'npm_config_manage_package_manager_versions' => 'false',
         ]);
         $process->setTimeout($timeout);
@@ -145,7 +135,9 @@ class NpmAuditService implements AuditServiceInterface
             }
 
             foreach ($via as $entry) {
-                if (!is_string($entry) && !is_array($entry)) {
+                if ((!is_string($entry) && !is_array($entry))
+                    || (is_array($entry) && array_key_exists('severity', $entry)
+                        && !in_array($entry['severity'], ['info', 'low', 'moderate', 'high', 'critical'], true))) {
                     throw new UnexpectedValueException('npm audit returned an invalid advisory.');
                 }
             }
@@ -160,26 +152,56 @@ class NpmAuditService implements AuditServiceInterface
                 $identifier = is_int($advisory['source'] ?? null)
                     ? (string) $advisory['source']
                     : ($url ?? (is_string($advisory['title'] ?? null) ? $advisory['title'] : 'unknown'));
+                $severity = $advisory['severity'] ?? $vulnerability['severity'];
+                $range = $advisory['range'] ?? $vulnerability['range'] ?? null;
+                $guidance = $this->npmGuidance($vulnerability, $range);
                 $findings[] = new Finding(
                     id: 'npm.advisory.' . hash('sha256', $identifier),
                     source: $this->getName(),
                     title: is_string($advisory['title'] ?? null) ? $advisory['title'] : 'Dependency security advisory',
-                    severity: Severity::fromScannerValue($advisory['severity'] ?? $vulnerability['severity']),
+                    severity: $severity === 'info' ? Severity::Low : Severity::fromScannerValue($severity),
                     description: sprintf('%s contains a known vulnerability.', $package),
-                    remediation: 'Upgrade the dependency using the remediation provided by npm.',
+                    remediation: $guidance['remediation'],
                     package: $package,
                     reference: $url,
                     path: $lockfile,
-                    metadata: array_filter([
-                        'affected_versions' => is_string($advisory['range'] ?? null)
-                            ? $advisory['range']
-                            : (is_string($vulnerability['range'] ?? null) ? $vulnerability['range'] : null),
-                    ], static fn (mixed $value): bool => $value !== null),
+                    metadata: $guidance['metadata'],
                 );
             }
         }
 
         return $findings;
+    }
+
+    /**
+     * @param array<string, mixed> $vulnerability
+     * @return array{remediation: string, metadata: array<string, string|bool>}
+     */
+    private function npmGuidance(array $vulnerability, mixed $range): array
+    {
+        $fix = $vulnerability['fixAvailable'] ?? null;
+        $metadata = ['package_manager' => 'npm'];
+        $steps = ['Trace the dependency with npm explain.'];
+        if (is_string($range) && $range !== '') {
+            $metadata['affected_versions'] = $range;
+            $steps[] = "Review a release outside the affected range $range.";
+        }
+        if (is_array($fix) && is_string($fix['name'] ?? null) && is_string($fix['version'] ?? null)) {
+            // npm may suggest updating a parent rather than the affected package itself.
+            $metadata['upgrade_package'] = $fix['name'];
+            $metadata['upgrade_version'] = $fix['version'];
+            $steps[] = sprintf('npm suggests reviewing %s@%s.', $fix['name'], $fix['version']);
+            if (is_bool($fix['isSemVerMajor'] ?? null)) {
+                $metadata['upgrade_major'] = $fix['isSemVerMajor'];
+                if ($fix['isSemVerMajor']) {
+                    $steps[] = 'Check breaking changes before this major upgrade.';
+                }
+            }
+        } elseif ($fix === false) {
+            $steps[] = 'npm reported no automatic fix. Review the parent dependency or a replacement.';
+        }
+        $steps[] = 'Refresh the lockfile, test the application and rerun npm audit.';
+        return ['remediation' => implode(' ', $steps), 'metadata' => $metadata];
     }
 
     /** @param array<string, mixed> $decoded */
@@ -229,17 +251,23 @@ class NpmAuditService implements AuditServiceInterface
                     throw new UnexpectedValueException($lock->manager . ' audit returned an invalid advisory severity or ID.');
                 }
 
+                $metadata = ['affected_versions' => $entry['vulnerable_versions'], 'package_manager' => $lock->manager];
+                $upgrade = 'a release outside ' . $entry['vulnerable_versions'];
+                if (is_string($entry['patched_versions'] ?? null) && $entry['patched_versions'] !== '') {
+                    $metadata['patched_versions'] = $entry['patched_versions'];
+                    $upgrade = 'the reported patched range ' . $entry['patched_versions'];
+                }
                 $findings[] = new Finding(
                     id: 'npm.advisory.' . hash('sha256', (string) $entry['id']),
                     source: $this->getName(),
                     title: $entry['title'],
                     severity: $entry['severity'] === 'info' ? Severity::Low : Severity::fromScannerValue($entry['severity']),
                     description: sprintf('%s contains a known vulnerability.', $package),
-                    remediation: sprintf('Upgrade the dependency using the remediation provided by %s.', $lock->manager),
+                    remediation: sprintf('Trace the dependency with %s why. Review %s, refresh the lockfile and rerun %s audit.', $lock->manager, $upgrade, $lock->manager),
                     package: $package,
                     reference: $entry['url'],
                     path: $lock->path,
-                    metadata: ['affected_versions' => $entry['vulnerable_versions'], 'package_manager' => $lock->manager],
+                    metadata: $metadata,
                 );
             }
         }

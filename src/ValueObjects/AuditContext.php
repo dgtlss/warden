@@ -5,6 +5,9 @@ declare(strict_types=1);
 namespace Dgtlss\Warden\ValueObjects;
 
 use Carbon\CarbonImmutable;
+use Dgtlss\Warden\Enums\AuditProfile;
+use Dgtlss\Warden\Enums\DependencyScope;
+use Dgtlss\Warden\Enums\PolicyPreset;
 use InvalidArgumentException;
 
 final readonly class AuditContext
@@ -12,6 +15,7 @@ final readonly class AuditContext
     /**
      * @param list<string> $only
      * @param list<string> $skip
+     * @param list<string>|null $files
      */
     public function __construct(
         public string $profile = 'ci',
@@ -20,12 +24,14 @@ final readonly class AuditContext
         public array $only = [],
         public array $skip = [],
         public ?CarbonImmutable $scannedAt = null,
+        public ?array $files = null,
+        public PolicyPreset $preset = PolicyPreset::Standard,
     ) {
-        if (!in_array($this->profile, ['ci', 'production', 'local'], true)) {
+        if (AuditProfile::tryFrom($this->profile) === null) {
             throw new InvalidArgumentException(sprintf('Invalid audit profile "%s".', $this->profile));
         }
 
-        if (!in_array($this->scope, ['production', 'all'], true)) {
+        if (DependencyScope::tryFrom($this->scope) === null) {
             throw new InvalidArgumentException(sprintf('Invalid dependency scope "%s".', $this->scope));
         }
 

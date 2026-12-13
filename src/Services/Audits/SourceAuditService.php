@@ -7,6 +7,7 @@ namespace Dgtlss\Warden\Services\Audits;
 use Dgtlss\Warden\Contracts\AuditServiceInterface;
 use Dgtlss\Warden\Services\Source\PhpSourceAnalyzer;
 use Dgtlss\Warden\Services\Source\SourceFileDiscovery;
+use Dgtlss\Warden\Services\Source\SourceWorkspace;
 use Dgtlss\Warden\Services\Source\TextSourceAnalyzer;
 use Dgtlss\Warden\ValueObjects\AuditContext;
 use Dgtlss\Warden\ValueObjects\AuditError;
@@ -18,6 +19,7 @@ class SourceAuditService implements AuditServiceInterface
         private readonly SourceFileDiscovery $sourceFileDiscovery,
         private readonly PhpSourceAnalyzer $phpSourceAnalyzer,
         private readonly TextSourceAnalyzer $textSourceAnalyzer,
+        private readonly ?SourceWorkspace $workspace = null,
     ) {
     }
 
@@ -28,8 +30,9 @@ class SourceAuditService implements AuditServiceInterface
 
     public function run(AuditContext $auditContext): AuditResult
     {
+        $workspace = $this->workspace ?? new SourceWorkspace($auditContext->files);
         $startedAt = microtime(true);
-        $files = $this->sourceFileDiscovery->discover();
+        $files = $this->sourceFileDiscovery->discover($workspace);
         $errors = $files['errors'];
         $pending = [];
         foreach ([...$files['php'], ...$files['blade'], ...$files['secrets']] as $file) {
@@ -42,7 +45,8 @@ class SourceAuditService implements AuditServiceInterface
             return $this->result([], $errors, $pending, $files['skipped']);
         }
 
-        $findings = $this->textSourceAnalyzer->secrets($files['secrets']);
+        $workspace->expectPhpAnalysis($files['php']);
+        $findings = $this->textSourceAnalyzer->secrets($files['secrets'], $workspace);
         foreach ($files['secrets'] as $file) {
             $pending[$file->getPathname()]--;
         }
@@ -70,7 +74,7 @@ class SourceAuditService implements AuditServiceInterface
                 break;
             }
 
-            $result = $this->phpSourceAnalyzer->analyze($file);
+            $result = $this->phpSourceAnalyzer->analyze($file, $workspace);
             $pending[$file->getPathname()]--;
             array_push($findings, ...$result['findings']);
             array_push($errors, ...$result['errors']);

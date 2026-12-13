@@ -20,8 +20,10 @@ final class JsonReporter implements ReportFormatter
     {
         $data = $auditReport->jsonSerialize();
         if ($this->extended) {
-            $data['schema_version'] = '2.1.0';
-            $data['gate'] = ['fail_on' => $auditReport->failOn, 'exit_code' => $auditReport->exitCode()];
+            if (!$auditReport->redacted) {
+                $data['schema_version'] = $auditReport->context->files === null ? '2.1.0' : 'warden.partial.v1';
+                $data['gate'] = ['fail_on' => $auditReport->failOn, 'exit_code' => $auditReport->exitCode()];
+            }
             $data['audits'] = array_map(
                 static fn (AuditResult $auditResult): array => [...$auditResult->jsonSerialize(), 'coverage' => $auditResult->coverage],
                 $auditReport->audits,

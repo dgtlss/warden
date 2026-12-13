@@ -4,58 +4,64 @@ declare(strict_types=1);
 
 namespace Dgtlss\Warden\Services;
 
+use Dgtlss\Warden\Enums\PolicyPreset;
 use Dgtlss\Warden\Enums\RuleDisposition;
 use Dgtlss\Warden\ValueObjects\AuditError;
 use Dgtlss\Warden\ValueObjects\AuditResult;
-use Dgtlss\Warden\ValueObjects\Finding;
 
 final class RulePolicy
 {
-    /** @var array<string, RuleDisposition> */
-    private const DEFAULTS = [
-        'source.secrets.provider-credential' => RuleDisposition::Enforced,
-        'source.secrets.suspicious-literal' => RuleDisposition::Advisory,
-        'source.php.sql-dynamic-raw' => RuleDisposition::Enforced,
-        'source.php.command-tainted-input' => RuleDisposition::Enforced,
-        'source.php.unsafe-deserialization' => RuleDisposition::Enforced,
-        'source.php.ssrf-tainted-url' => RuleDisposition::Enforced,
-        'source.php.path-traversal' => RuleDisposition::Enforced,
-        'source.php.open-redirect' => RuleDisposition::Enforced,
-        'source.php.xss-tainted-output' => RuleDisposition::Enforced,
-        'source.php.tls-verification-disabled' => RuleDisposition::Enforced,
-        'source.php.weak-cipher' => RuleDisposition::Enforced,
-        'source.laravel.csrf-disabled' => RuleDisposition::Enforced,
-        'source.blade.unescaped-output' => RuleDisposition::Advisory,
-        'source.blade.form-missing-csrf' => RuleDisposition::Advisory,
-        'source.laravel.mass-assignment-disabled' => RuleDisposition::Advisory,
-        'source.laravel.authorization.route-middleware' => RuleDisposition::Enforced,
-        'source.laravel.authorization.route-middleware-unresolved' => RuleDisposition::Advisory,
-        'source.laravel.authorization.sensitive-action' => RuleDisposition::Advisory,
-        'source.laravel.authorization.request-mass-assignment' => RuleDisposition::Advisory,
-        'source.laravel.authorization.broad-token-abilities' => RuleDisposition::Advisory,
-        'source.php.debug-call' => RuleDisposition::Advisory,
-        'source.php.sensitive-log' => RuleDisposition::Advisory,
-        'source.php.weak-hash-context' => RuleDisposition::Advisory,
-        'source.php.insecure-rng-context' => RuleDisposition::Advisory,
-        'laravel.cors.wildcard-credentials' => RuleDisposition::Enforced,
-        'laravel.cors.wildcard-origin' => RuleDisposition::Advisory,
-        'laravel.debug-tool.telescope-enabled' => RuleDisposition::Enforced,
-        'laravel.debug-tool.debugbar-enabled' => RuleDisposition::Enforced,
-        'laravel.debug-tool.clockwork-enabled' => RuleDisposition::Enforced,
-        'deployment.env.permissions' => RuleDisposition::Advisory,
-        'deployment.path.world-writable' => RuleDisposition::Advisory,
-        'platform.php.eol' => RuleDisposition::Enforced,
-        'platform.php.security-only' => RuleDisposition::Advisory,
-        'platform.laravel.eol' => RuleDisposition::Enforced,
-        'platform.laravel.security-only' => RuleDisposition::Advisory,
-        'supply-chain.composer.recent-package' => RuleDisposition::Advisory,
-        'supply-chain.composer.recent-executable-package' => RuleDisposition::Enforced,
-        'supply-chain.composer.release-time-missing' => RuleDisposition::Advisory,
-    ];
+    /** @var array<string, \Dgtlss\Warden\Contracts\SourceRule> */
+    private array $custom = [];
+
+    /** @var array<string, \Dgtlss\Warden\ValueObjects\RuleDefinition> */
+    private array $definitions = [];
+
+    /** @return array<string, \Dgtlss\Warden\ValueObjects\RuleDefinition> */
+    public function definitions(): array
+    {
+        if ($this->definitions !== []) {
+            return $this->definitions;
+        }
+        $rules = RuleCatalogue::builtIn();
+        $custom = config('warden.source_rules', []);
+        if (!is_array($custom) || !array_is_list($custom)) {
+            throw new \InvalidArgumentException('warden.source_rules must be a list of source rule classes.');
+        }
+        $instances = [];
+        foreach ($custom as $class) {
+            if (!is_string($class) || !is_a($class, \Dgtlss\Warden\Contracts\SourceRule::class, true)) {
+                throw new \InvalidArgumentException('Source rules must implement SourceRule.');
+            }
+            $rule = app($class);
+            $definition = $rule->definition();
+            $id = $definition->id;
+            if ($definition->audit !== 'source' || preg_match('/^custom\.[a-z0-9][a-z0-9_.-]*$/D', $id) !== 1 || isset($rules[$id]) || !$definition->configurable) {
+                throw new \InvalidArgumentException('Expected a unique configurable custom.* source rule.');
+            }
+            $instances[$id] = $rule;
+            $rules[$id] = $definition;
+        }
+        $this->custom = $instances;
+        return $this->definitions = $rules;
+    }
+
+    /** @return array<string, \Dgtlss\Warden\Contracts\SourceRule> */
+    public function sourceRules(): array
+    {
+        $this->definitions();
+        return array_filter($this->custom, fn (string $id): bool => $this->enabled($id), ARRAY_FILTER_USE_KEY);
+    }
 
     /** @return list<AuditError> */
     public function errors(): array
     {
+        $this->definitions = [];
+        try {
+            $this->definitions();
+        } catch (\Throwable $throwable) {
+            return [new AuditError('configuration', 'invalid_source_rule', $throwable->getMessage())];
+        }
         $overrides = config('warden.rule_overrides', []);
         if (!is_array($overrides)) {
             return [new AuditError('configuration', 'invalid_rule_overrides', 'warden.rule_overrides must be an array.')];
@@ -63,7 +69,7 @@ final class RulePolicy
 
         $errors = [];
         foreach ($overrides as $id => $value) {
-            if (!is_string($id) || !isset(self::DEFAULTS[$id])) {
+            if (!is_string($id) || !($this->definitions[$id]->configurable ?? false)) {
                 $errors[] = new AuditError('configuration', 'unknown_rule', sprintf('Unknown rule override "%s".', (string) $id));
                 continue;
             }
@@ -76,16 +82,17 @@ final class RulePolicy
         return $errors;
     }
 
-    public function disposition(string $id): ?RuleDisposition
+    public function disposition(string $id, PolicyPreset $preset = PolicyPreset::Standard): ?RuleDisposition
     {
-        $default = self::DEFAULTS[$id] ?? null;
-        if ($default === null) {
+        $definition = $this->definitions()[$id] ?? null;
+        if (!$definition?->configurable) {
             return null;
         }
 
         $overrides = config('warden.rule_overrides', []);
         $override = is_array($overrides) ? ($overrides[$id] ?? null) : null;
 
+        $default = $preset->disposition($definition);
         return is_string($override) ? (RuleDisposition::tryFrom($override) ?? $default) : $default;
     }
 
@@ -98,18 +105,18 @@ final class RulePolicy
      * @param list<AuditResult> $results
      * @return list<AuditResult>
      */
-    public function apply(array $results): array
+    public function apply(array $results, PolicyPreset $preset = PolicyPreset::Standard): array
     {
         $updated = [];
         foreach ($results as $result) {
             $findings = [];
             foreach ($result->findings as $finding) {
-                $disposition = $this->disposition($finding->id);
+                $disposition = $this->disposition($finding->id, $preset);
                 if ($disposition === RuleDisposition::Off) {
                     continue;
                 }
 
-                $findings[] = $disposition instanceof \Dgtlss\Warden\Enums\RuleDisposition
+                $findings[] = $disposition instanceof RuleDisposition
                     ? $finding->withBlocking($disposition === RuleDisposition::Enforced)
                     : $finding;
             }
@@ -123,6 +130,6 @@ final class RulePolicy
     /** @return list<string> */
     public function ruleIds(): array
     {
-        return array_keys(self::DEFAULTS);
+        return array_keys(array_filter($this->definitions(), static fn ($rule): bool => $rule->configurable));
     }
 }

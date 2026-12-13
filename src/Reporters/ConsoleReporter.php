@@ -6,7 +6,6 @@ namespace Dgtlss\Warden\Reporters;
 
 use Dgtlss\Warden\Contracts\ReportFormatter;
 use Dgtlss\Warden\ValueObjects\AuditReport;
-use Dgtlss\Warden\ValueObjects\AuditResult;
 use Dgtlss\Warden\ValueObjects\Finding;
 use Symfony\Component\Console\Formatter\OutputFormatter;
 
@@ -25,6 +24,7 @@ final class ConsoleReporter implements ReportFormatter
 
     public function format(AuditReport $auditReport): string
     {
+        $summary = new ConsoleSummary();
         $findings = $auditReport->findings();
         $errors = $auditReport->errors();
         $duration = array_sum(array_map(static fn ($audit): float => $audit->durationMs, $auditReport->audits));
@@ -34,12 +34,12 @@ final class ConsoleReporter implements ReportFormatter
 
         $lines = [
             '',
-            '<fg=cyan;options=bold>WARDEN 2.3.0</>  <options=bold>SECURITY AUDIT</>',
+            sprintf('<fg=cyan;options=bold>WARDEN %s</>  <options=bold>%sSECURITY AUDIT</>', $this->escape($auditReport->wardenVersion()), $auditReport->context->files === null ? '' : 'PARTIAL '),
             sprintf(
                 '<fg=gray>%s profile  •  %s dependencies  •  %s</>',
                 $this->escape(strtoupper($auditReport->context->profile)),
                 $this->escape($auditReport->context->scope),
-                $this->duration($duration),
+                $summary->duration($duration),
             ),
             '',
             sprintf(
@@ -53,13 +53,17 @@ final class ConsoleReporter implements ReportFormatter
             ),
             sprintf(
                 '%s  •  <options=bold>%d blocking</>  •  <fg=gray>%d advisory</>',
-                $this->severitySummary($findings),
+                $summary->severitySummary($findings),
                 $blocking,
                 count($findings) - $blocking,
             ),
         ];
 
         $lines[] = sprintf('Gate: --fail-on=%s; exit %d', $auditReport->failOn, $auditReport->exitCode());
+
+        if ($auditReport->context->preset !== \Dgtlss\Warden\Enums\PolicyPreset::Standard) {
+            $lines[] = 'Policy preset: ' . $auditReport->context->preset->value;
+        }
 
         if ($auditReport->audits !== []) {
             $lines[] = '';
@@ -75,7 +79,7 @@ final class ConsoleReporter implements ReportFormatter
                 'TIME',
             )) . '</>';
             foreach ($auditReport->audits as $audit) {
-                $lines[] = $this->auditSummary($audit);
+                $lines[] = $summary->auditSummary($audit);
                 if ($audit->coverage !== null) {
                     $lines[] = sprintf('   Coverage: %d scanned; %d skipped; %d errors', $audit->coverage['scanned'], $audit->coverage['skipped'], $audit->coverage['errors']);
                 }
@@ -89,7 +93,7 @@ final class ConsoleReporter implements ReportFormatter
             foreach ($errors as $error) {
                 $lines[] = sprintf(
                     '<fg=red>●</> <options=bold>%s</>  <fg=gray>%s</>',
-                    $this->escape($this->auditLabel($error->audit)),
+                    $this->escape($summary->auditLabel($error->audit)),
                     $this->escape($error->code),
                 );
                 array_push($lines, ...$this->detail('Message', $error->message));
@@ -114,15 +118,15 @@ final class ConsoleReporter implements ReportFormatter
             $lines[] = '';
             $lines[] = sprintf(
                 '<fg=cyan;options=bold>%s</>  <options=bold>%d finding%s</>  <fg=gray>• %s</>%s',
-                $this->escape($this->auditLabel($audit->audit)),
+                $this->escape($summary->auditLabel($audit->audit)),
                 count($audit->findings),
                 count($audit->findings) === 1 ? '' : 's',
-                $this->escape($this->plainSeveritySummary($audit->findings)),
+                $this->escape($summary->plainSeveritySummary($audit->findings)),
                 $audit->succeeded() ? '' : '  <fg=red;options=bold>INCOMPLETE</>',
             );
             $lines[] = '<fg=cyan>' . str_repeat('━', 72) . '</>';
 
-            $groups = $this->groups($audit->findings);
+            $groups = FindingGroups::groups($audit->findings);
             foreach (['critical', 'high', 'medium', 'low'] as $severity) {
                 $section = array_values(array_filter($groups, static fn (array $group): bool => $group['severity'] === $severity));
                 if ($section === []) {
@@ -130,7 +134,7 @@ final class ConsoleReporter implements ReportFormatter
                 }
 
                 $sectionCount = array_sum(array_map(static fn (array $group): int => count($group['findings']), $section));
-                $lines[] = sprintf('%s  <fg=gray>%d</>', $this->severityLabel($severity), $sectionCount);
+                $lines[] = sprintf('%s  <fg=gray>%d</>', $summary->severityLabel($severity), $sectionCount);
 
                 foreach ($section as $group) {
                     $count = count($group['findings']);
@@ -149,7 +153,7 @@ final class ConsoleReporter implements ReportFormatter
                         array_push($lines, ...$this->detail('Package', implode(', ', $packages)));
                     }
 
-                    $locations = $this->locations($group['findings']);
+                    $locations = FindingGroups::locations($group['findings']);
                     if ($locations !== []) {
                         array_push($lines, ...$this->locationLines($locations));
                     }
@@ -180,56 +184,6 @@ final class ConsoleReporter implements ReportFormatter
     }
 
     /**
-     * @param list<Finding> $findings
-     * @return list<array{severity: string, blocking: bool, id: string, title: string, remediation: ?string, findings: list<Finding>}>
-     */
-    private function groups(array $findings): array
-    {
-        $groups = [];
-        foreach ($findings as $finding) {
-            $key = hash('sha256', implode('|', [
-                $finding->severity->value,
-                $finding->blocking ? 'blocking' : 'advisory',
-                $finding->id,
-                $finding->title,
-                $finding->remediation ?? '',
-            ]));
-            if (!isset($groups[$key])) {
-                $groups[$key] = [
-                    'severity' => $finding->severity->value,
-                    'blocking' => $finding->blocking,
-                    'id' => $finding->id,
-                    'title' => $finding->title,
-                    'remediation' => $finding->remediation,
-                    'findings' => [],
-                ];
-            }
-
-            $groups[$key]['findings'][] = $finding;
-        }
-
-        return array_values($groups);
-    }
-
-    /**
-     * @param list<Finding> $findings
-     * @return list<string>
-     */
-    private function locations(array $findings): array
-    {
-        $locations = [];
-        foreach ($findings as $finding) {
-            if ($finding->path === null) {
-                continue;
-            }
-
-            $locations[] = $finding->path . ($finding->line === null ? '' : ':' . $finding->line);
-        }
-
-        return array_values(array_unique($locations));
-    }
-
-    /**
      * @param list<string> $locations
      * @return list<string>
      */
@@ -256,115 +210,6 @@ final class ConsoleReporter implements ReportFormatter
         }
 
         return $lines;
-    }
-
-    /** @param list<Finding> $findings */
-    private function severitySummary(array $findings): string
-    {
-        $parts = [];
-        foreach (['critical', 'high', 'medium', 'low'] as $severity) {
-            $count = count(array_filter($findings, static fn (Finding $finding): bool => $finding->severity->value === $severity));
-            if ($count > 0) {
-                $parts[] = sprintf('%s %d', $this->severityLabel($severity), $count);
-            }
-        }
-
-        return $parts === [] ? '<fg=green>Clean</>' : implode('  ', $parts);
-    }
-
-    private function auditSummary(AuditResult $auditResult): string
-    {
-        $status = $auditResult->succeeded() ? '<fg=green>✓</>' : '<fg=red>✗</>';
-        $label = str_pad($this->auditLabel($auditResult->audit), 20);
-        $findingCount = count($auditResult->findings);
-        $resultText = match (true) {
-            $findingCount > 0 => sprintf('%d finding%s', $findingCount, $findingCount === 1 ? '' : 's'),
-            !$auditResult->succeeded() => 'incomplete',
-            default => 'clean',
-        };
-        $result = str_pad($resultText, 13);
-        $counts = $this->severityCounts($auditResult->findings);
-        $severity = $findingCount === 0
-            ? str_repeat(' ', 26)
-            : sprintf('C %3d  H %3d  M %3d  L %3d', $counts['critical'], $counts['high'], $counts['medium'], $counts['low']);
-        $blocking = count(array_filter($auditResult->findings, static fn (Finding $finding): bool => $finding->blocking));
-        $disposition = $findingCount === 0
-            ? str_repeat(' ', 26)
-            : sprintf('%3d blocking  %3d advisory', $blocking, $findingCount - $blocking);
-        $errorCount = count($auditResult->errors);
-        $errors = str_pad($errorCount === 0 ? '' : sprintf('%d error%s', $errorCount, $errorCount === 1 ? '' : 's'), 10);
-        $time = str_pad($this->duration($auditResult->durationMs), 9, ' ', STR_PAD_LEFT);
-        $resultStyle = match (true) {
-            !$auditResult->succeeded() && $findingCount === 0 => 'red',
-            $findingCount === 0 => 'green',
-            default => 'default',
-        };
-
-        return sprintf(
-            '%s  <options=bold>%s</> <fg=%s>%s</> <fg=gray>%s</> <fg=gray>%s</> <fg=red>%s</> <fg=gray>%s</>',
-            $status,
-            $this->escape($label),
-            $resultStyle,
-            $this->escape($result),
-            $this->escape($severity),
-            $this->escape($disposition),
-            $this->escape($errors),
-            $this->escape($time),
-        );
-    }
-
-    /** @param list<Finding> $findings */
-    private function plainSeveritySummary(array $findings): string
-    {
-        $labels = ['critical' => 'C', 'high' => 'H', 'medium' => 'M', 'low' => 'L'];
-        $counts = $this->severityCounts($findings);
-        $parts = [];
-        foreach ($labels as $severity => $label) {
-            $count = $counts[$severity];
-            if ($count > 0) {
-                $parts[] = $label . ' ' . $count;
-            }
-        }
-
-        return implode('  ', $parts);
-    }
-
-    /**
-     * @param list<Finding> $findings
-     * @return array{critical: int, high: int, medium: int, low: int}
-     */
-    private function severityCounts(array $findings): array
-    {
-        $counts = ['critical' => 0, 'high' => 0, 'medium' => 0, 'low' => 0];
-        foreach ($findings as $finding) {
-            $counts[$finding->severity->value]++;
-        }
-
-        return $counts;
-    }
-
-    private function auditLabel(string $audit): string
-    {
-        return strtoupper(str_replace('-', ' ', $audit));
-    }
-
-    private function severityLabel(string $severity): string
-    {
-        $color = match ($severity) {
-            'critical' => 'red',
-            'high' => 'magenta',
-            'medium' => 'yellow',
-            default => 'blue',
-        };
-
-        return sprintf('<fg=%s;options=bold>%s</>', $color, strtoupper($severity));
-    }
-
-    private function duration(float $milliseconds): string
-    {
-        return $milliseconds >= 1000
-            ? number_format($milliseconds / 1000, 2) . 's'
-            : number_format($milliseconds, 1) . 'ms';
     }
 
     /** @param list<string> $lines */

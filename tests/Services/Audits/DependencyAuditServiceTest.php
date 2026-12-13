@@ -69,6 +69,24 @@ final class DependencyAuditServiceTest extends TestCase
         self::assertTrue($auditResult->succeeded());
     }
 
+    public function testUnexpectedComposerStructuresFailEvenWithZeroProcessExit(): void
+    {
+        $service = new class extends ComposerAuditService {
+            public string $response;
+
+            protected function createProcess(array $command, int $timeout): Process
+            {
+                return new Process([PHP_BINARY, '-r', 'echo $argv[1];', $this->response]);
+            }
+        };
+        foreach (['{}', '[]', '{"advisories":"unexpected"}', '{"advisories":{"vendor/package":[false]}}', '{"advisories":[],"abandoned":false}'] as $json) {
+            $service->response = $json;
+            self::assertSame('malformed_output', $service->run(new AuditContext())->errors[0]->code);
+        }
+        $service->response = '{"advisories":[],"abandoned":[]}';
+        self::assertTrue($service->run(new AuditContext())->succeeded());
+    }
+
     public function testMalformedComposerOutputIsAnExecutionError(): void
     {
         $service = new class extends ComposerAuditService {

@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Dgtlss\Warden\Notifications\Concerns;
 
 trait HasSeverityHelpers

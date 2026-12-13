@@ -7,6 +7,8 @@ namespace Dgtlss\Warden\Services\Audits;
 use Dgtlss\Warden\Contracts\AuditServiceInterface;
 use Dgtlss\Warden\Services\Source\AuthorizationSourceAnalyzer;
 use Dgtlss\Warden\Services\Source\SourceFileDiscovery;
+use Dgtlss\Warden\Services\Source\SourceWorkspace;
+use Dgtlss\Warden\Support\Paths;
 use Dgtlss\Warden\ValueObjects\AuditContext;
 use Dgtlss\Warden\ValueObjects\AuditError;
 use Dgtlss\Warden\ValueObjects\AuditResult;
@@ -21,7 +23,14 @@ class AuthorizationAuditService implements AuditServiceInterface
     public function __construct(
         private readonly SourceFileDiscovery $discovery,
         private readonly AuthorizationSourceAnalyzer $analyzer,
+        private readonly ?SourceWorkspace $workspace = null,
     ) {
+    }
+
+    /** @return list<array<string, mixed>> */
+    public function routesReviewed(): array
+    {
+        return $this->analyzer->routesReviewed();
     }
 
     public function getName(): string
@@ -31,6 +40,7 @@ class AuthorizationAuditService implements AuditServiceInterface
 
     public function run(AuditContext $auditContext): AuditResult
     {
+        $workspace = $this->workspace ?? new SourceWorkspace($auditContext->files);
         $startedAt = microtime(true);
         $routes = config('warden.audits.authorization.routes', []);
         $actions = config('warden.audits.authorization.sensitive_actions', ['store', 'update', 'destroy']);
@@ -39,13 +49,19 @@ class AuthorizationAuditService implements AuditServiceInterface
             || !$this->stringList($actions) || !$this->stringList($controllers)) {
             return AuditResult::failed($this->getName(), 'invalid_configuration', 'Authorization routes must map path patterns to middleware lists; sensitive_actions and sensitive_controllers must be lists of non-empty strings.');
         }
+        foreach (['public_routes', 'api_patterns'] as $key) {
+            $patterns = config('warden.audits.authorization.' . $key, []);
+            if (!is_array($patterns) || !$this->stringList($patterns)) {
+                return AuditResult::failed($this->getName(), 'invalid_configuration', $key . ' must be a list of route patterns.');
+            }
+        }
         foreach ($routes as $pattern => $middleware) {
             if (!is_string($pattern) || trim($pattern) === '' || !is_array($middleware) || !$this->stringList($middleware) || $middleware === []) {
                 return AuditResult::failed($this->getName(), 'invalid_configuration', 'Each protected route pattern requires a non-empty list of middleware names.');
             }
         }
 
-        $files = $this->discovery->discover();
+        $files = $this->discovery->discover($workspace, true);
         $errors = array_map(fn (AuditError $error): AuditError => new AuditError($this->getName(), $error->code, $error->message), $files['errors']);
         $sources = [];
         $scanned = 0;
@@ -55,9 +71,9 @@ class AuthorizationAuditService implements AuditServiceInterface
                 $errors[] = new AuditError($this->getName(), 'timeout', 'Authorization source analysis exceeded the configured timeout.');
                 break;
             }
-            $path = $file->getRelativePathname();
+            $path = Paths::source($file);
             try {
-                $nodes = $parser->parse($file->getContents()) ?? [];
+                $nodes = $workspace->parse($parser, $path, $file->getContents(), last: true);
                 $sources[$path] = (new NodeTraverser(new NameResolver()))->traverse($nodes);
                 $scanned++;
             } catch (Error) {

@@ -6,6 +6,7 @@ namespace Dgtlss\Warden\Services\Audits;
 
 use Dgtlss\Warden\Contracts\AuditServiceInterface;
 use Dgtlss\Warden\Enums\Severity;
+use Dgtlss\Warden\Support\Paths;
 use Dgtlss\Warden\ValueObjects\AuditContext;
 use Dgtlss\Warden\ValueObjects\AuditResult;
 use Dgtlss\Warden\ValueObjects\Finding;
@@ -33,9 +34,9 @@ final class StorageAuditService implements AuditServiceInterface
                     source: $this->getName(),
                     title: 'Environment file permissions are too broad',
                     severity: Severity::Medium,
-                    description: sprintf('%s permissions are %s and permit world read or write access.', $this->relativePath($envPath), substr(sprintf('%o', $permissions), -4)),
+                    description: sprintf('%s permissions are %s and permit world read or write access.', Paths::relative($envPath), substr(sprintf('%o', $permissions), -4)),
                     remediation: 'Restrict .env to the deployment owner/group, normally mode 600 or 640.',
-                    path: $this->relativePath($envPath),
+                    path: Paths::relative($envPath),
                     blocking: false,
                     identity: 'env-permissions',
                 );
@@ -48,7 +49,7 @@ final class StorageAuditService implements AuditServiceInterface
             'bootstrap/cache' => app()->bootstrapPath('cache'),
         ];
         foreach ($directories as $directory => $path) {
-            $relativePath = $this->relativePath($path);
+            $relativePath = Paths::relative($path);
             $permissions = @fileperms($path);
             if (is_int($permissions) && ($permissions & 0002) !== 0) {
                 $findings[] = new Finding(
@@ -79,13 +80,5 @@ final class StorageAuditService implements AuditServiceInterface
         }
 
         return AuditResult::complete($this->getName(), $findings);
-    }
-
-    private function relativePath(string $path): string
-    {
-        $path = realpath($path) ?: $path;
-        $root = rtrim(realpath(base_path()) ?: base_path(), DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR;
-
-        return str_starts_with($path, $root) ? substr($path, strlen($root)) : $path;
     }
 }

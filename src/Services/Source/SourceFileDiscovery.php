@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Dgtlss\Warden\Services\Source;
 
+use Dgtlss\Warden\Support\Paths;
 use Dgtlss\Warden\ValueObjects\AuditError;
 use Symfony\Component\Finder\Finder;
 use Symfony\Component\Finder\SplFileInfo;
@@ -14,7 +15,7 @@ final class SourceFileDiscovery
     private array $discoveryErrors = [];
 
     /** @return array{php: list<SplFileInfo>, blade: list<SplFileInfo>, secrets: list<SplFileInfo>, errors: list<AuditError>, skipped: int} */
-    public function discover(): array
+    public function discover(?SourceWorkspace $workspace = null, bool $phpOnly = false): array
     {
         $this->discoveryErrors = [];
         $maxKb = config('warden.audits.source.max_file_size_kb', 1024);
@@ -31,37 +32,46 @@ final class SourceFileDiscovery
             return ['skipped' => 0, 'php' => [], 'blade' => [], 'secrets' => [], 'errors' => [new AuditError('source', 'invalid_configuration', 'Source paths must be non-empty paths relative to the application root.')]];
         }
 
+        $phpPaths = $this->stringList($phpPaths);
+        $bladePaths = $this->stringList($bladePaths);
         $excludedPaths = $this->stringList($exclude);
-        $secrets = $this->filesWithin(['*.php', '*.blade.php', '*.js', '*.ts', '*.json', '*.yaml', '*.yml', '.env.example'], $excludedPaths);
-        $php = array_values(array_filter($secrets, fn (SplFileInfo $file): bool => str_ends_with($file->getFilename(), '.php') && $this->withinPaths($file, $this->stringList($phpPaths))));
-        $blade = array_values(array_filter($secrets, fn (SplFileInfo $file): bool => str_ends_with($file->getFilename(), '.blade.php') && $this->withinPaths($file, $this->stringList($bladePaths))));
-
-        $errors = $this->discoveryErrors;
-        $skipped = [];
-        $limit = $maxKb * 1024;
-        foreach (array_merge($php, $blade, $secrets) as $file) {
-            if (!$file->isReadable()) {
-                $errors[$file->getPathname()] = new AuditError('source', 'unreadable_file', sprintf('Unable to read %s.', $file->getRelativePathname()));
-            } elseif ($file->getSize() > $limit) {
-                $errors[$file->getPathname()] = new AuditError('source', 'file_too_large', sprintf('%s exceeds the configured source file limit.', $file->getRelativePathname()));
+        $workspace ??= new SourceWorkspace();
+        if ($workspace->candidates === null) {
+            $workspace->candidates = $this->filesWithin(['*.php', '*.blade.php', '*.js', '*.ts', '*.json', '*.yaml', '*.yml', '.env.example'], $excludedPaths);
+            $workspace->errors = $this->discoveryErrors;
+        }
+        $php = [];
+        $blade = [];
+        $secrets = [];
+        $errors = $workspace->errors;
+        $skipped = 0;
+        foreach ($workspace->candidates as $file) {
+            $path = Paths::source($file);
+            if ($workspace->selected !== null && !isset($workspace->selected[$path])) {
+                continue;
+            }
+            $isPhp = str_ends_with($path, '.php') && $this->withinPaths($file, $phpPaths);
+            if ($phpOnly && !$isPhp) {
+                continue;
+            }
+            if (!$file->isReadable() || $file->getSize() > $maxKb * 1024) {
+                $errors[] = !$file->isReadable()
+                    ? new AuditError('source', 'unreadable_file', sprintf('Unable to read %s.', $path))
+                    : new AuditError('source', 'file_too_large', sprintf('%s exceeds the configured source file limit.', $path));
+                $skipped++;
+                continue;
+            }
+            if ($isPhp) {
+                $php[] = $file;
+            }
+            if (!$phpOnly) {
+                $secrets[] = $file;
+                if (str_ends_with($path, '.blade.php') && $this->withinPaths($file, $bladePaths)) {
+                    $blade[] = $file;
+                }
             }
         }
-
-        foreach ($errors as $error) {
-            if (in_array($error->code, ['unreadable_file', 'file_too_large'], true)) {
-                $skipped[$error->message] = true;
-            }
-        }
-
-        $allowed = static fn (SplFileInfo $file): bool => $file->isReadable() && $file->getSize() <= $limit && $file->getFilename() !== '.env';
-
-        return [
-            'php' => array_values(array_filter($php, $allowed)),
-            'blade' => array_values(array_filter($blade, $allowed)),
-            'secrets' => array_values(array_filter($secrets, $allowed)),
-            'errors' => array_values($errors),
-            'skipped' => count($skipped),
-        ];
+        return ['php' => $php, 'blade' => $blade, 'secrets' => $secrets, 'errors' => $errors, 'skipped' => $skipped];
     }
 
     /**
@@ -89,7 +99,7 @@ final class SourceFileDiscovery
             $this->discoveryErrors[] = new AuditError('source', 'unreadable_directory', $accessDeniedException->getMessage());
         }
 
-        usort($files, static fn (SplFileInfo $a, SplFileInfo $b): int => $a->getRealPath() <=> $b->getRealPath());
+        usort($files, static fn (SplFileInfo $a, SplFileInfo $b): int => Paths::source($a) <=> Paths::source($b));
 
         return $files;
     }
@@ -99,9 +109,9 @@ final class SourceFileDiscovery
     {
         foreach ($paths as $path) {
             // Finder returns paths relative to the root, without dot segments.
-            $segments = array_filter(explode('/', str_replace(DIRECTORY_SEPARATOR, '/', $path)), static fn (string $segment): bool => $segment !== '' && $segment !== '.');
+            $segments = array_filter(explode('/', Paths::normalize($path)), static fn (string $segment): bool => $segment !== '' && $segment !== '.');
             $path = implode('/', $segments);
-            $relativePath = str_replace(DIRECTORY_SEPARATOR, '/', $file->getRelativePathname());
+            $relativePath = Paths::source($file);
             if ($path === '' || str_starts_with($relativePath, $path . '/')) {
                 return true;
             }
@@ -120,19 +130,22 @@ final class SourceFileDiscovery
     }
 
     /**
-     * @param array<mixed> $items
+     * @param array<string> $items
      * @return list<string>
      */
     private function stringList(array $items): array
     {
-        return array_values(array_filter($items, static fn (mixed $item): bool => is_string($item) && trim($item) !== ''));
+        return array_values(array_map(Paths::normalize(...), $items));
     }
 
-    /** @param array<mixed> $paths */
+    /**
+     * @param array<mixed> $paths
+     * @phpstan-assert-if-true array<string> $paths
+     */
     private function validPaths(array $paths): bool
     {
         foreach ($paths as $path) {
-            if (!is_string($path) || trim($path) === '' || str_starts_with($path, DIRECTORY_SEPARATOR) || preg_match('#(^|[\\/])\.\.([\\/]|$)#', $path) === 1) {
+            if (!is_string($path) || trim($path) === '' || Paths::absolute($path) || in_array('..', explode('/', Paths::normalize($path)), true)) {
                 return false;
             }
         }
