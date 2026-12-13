@@ -22,14 +22,15 @@ final class SecretLiteralContext
     }
 
     /** @return array<int, true> */
-    public function nonSecretLiteralOffsets(string $contents, string $path): array
+    public function nonSecretLiteralOffsets(string $contents, string $path, ?SourceWorkspace $workspace = null): array
     {
         if (!str_ends_with($path, '.php')) {
             return [];
         }
 
         try {
-            $nodes = $this->parser->parse($contents) ?? [];
+            $nodes = ($workspace ?? new SourceWorkspace())->parse($this->parser, $path, $contents);
+            $nodes = (new NodeTraverser(new \PhpParser\NodeVisitor\CloningVisitor()))->traverse($nodes);
             $nodes = (new NodeTraverser(new NameResolver()))->traverse($nodes);
         } catch (Error) {
             // Unrecognised context must not suppress a possible credential.

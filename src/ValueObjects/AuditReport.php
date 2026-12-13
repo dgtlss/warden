@@ -11,6 +11,9 @@ use JsonSerializable;
 
 final readonly class AuditReport implements JsonSerializable
 {
+    /** @var list<Finding> */
+    private array $ordered;
+
     /**
      * @param list<AuditResult> $audits
      * @param list<Finding> $ignoredFindings
@@ -25,12 +28,8 @@ final readonly class AuditReport implements JsonSerializable
         public ?CarbonImmutable $scannedAt = null,
         public string $failOn = 'low',
         public ?array $introducedFindings = null,
+        public bool $redacted = false,
     ) {
-    }
-
-    /** @return list<Finding> */
-    public function findings(): array
-    {
         $findings = [];
         foreach ($this->audits as $audit) {
             array_push($findings, ...$audit->findings);
@@ -46,7 +45,13 @@ final readonly class AuditReport implements JsonSerializable
                 <=> [$right->source, $right->id, $right->fingerprint()];
         });
 
-        return $findings;
+        $this->ordered = $findings;
+    }
+
+    /** @return list<Finding> */
+    public function findings(): array
+    {
+        return $this->ordered;
     }
 
     /** @return list<AuditError> */
@@ -84,18 +89,18 @@ final readonly class AuditReport implements JsonSerializable
      */
     public function withFilteredFindings(array $audits, array $ignoredFindings, array $configurationErrors): self
     {
-        return new self($this->context, $audits, $ignoredFindings, $configurationErrors, $this->scannedAt, $this->failOn, $this->introducedFindings);
+        return new self($this->context, $audits, $ignoredFindings, $configurationErrors, $this->scannedAt, $this->failOn, $this->introducedFindings, $this->redacted);
     }
 
     public function withGate(string $failOn): self
     {
-        return new self($this->context, $this->audits, $this->ignoredFindings, $this->configurationErrors, $this->scannedAt, $failOn, $this->introducedFindings);
+        return new self($this->context, $this->audits, $this->ignoredFindings, $this->configurationErrors, $this->scannedAt, $failOn, $this->introducedFindings, $this->redacted);
     }
 
     /** @param list<Finding> $findings */
     public function withIntroducedFindings(array $findings): self
     {
-        return new self($this->context, $this->audits, $this->ignoredFindings, $this->configurationErrors, $this->scannedAt, $this->failOn, $findings);
+        return new self($this->context, $this->audits, $this->ignoredFindings, $this->configurationErrors, $this->scannedAt, $this->failOn, $findings, $this->redacted);
     }
 
     public function failsGate(Finding $finding): bool
@@ -117,8 +122,8 @@ final readonly class AuditReport implements JsonSerializable
             $blocking += $finding->blocking ? 1 : 0;
         }
 
-        return [
-            'schema_version' => '2.0.0',
+        $data = [
+            'schema_version' => $this->context->files === null ? '2.0.0' : 'warden.partial.v1',
             'warden_version' => $this->wardenVersion(),
             'run' => [
                 'status' => $errors === [] ? 'completed' : 'failed',
@@ -139,10 +144,30 @@ final readonly class AuditReport implements JsonSerializable
             'ignored_findings' => $this->ignoredFindings,
             'errors' => $errors,
         ];
+
+        if ($this->redacted) {
+            $data['schema_version'] = 'warden.redacted.v1';
+            $data['run']['partial'] = $this->context->files !== null;
+            $data['run']['preset'] = $this->context->preset->value;
+            $data['gate'] = ['fail_on' => $this->failOn, 'exit_code' => $this->exitCode()];
+            $withoutFingerprint = static function (Finding $finding): array {
+                $row = $finding->jsonSerialize();
+                unset($row['fingerprint']);
+                return $row;
+            };
+            $data['findings'] = array_map($withoutFingerprint, $findings);
+            $data['ignored_findings'] = array_map($withoutFingerprint, $this->ignoredFindings);
+        }
+
+        return $data;
     }
 
-    private function wardenVersion(): string
+    public function wardenVersion(): string
     {
+        if ($this->redacted) {
+            return 'redacted';
+        }
+
         if (InstalledVersions::isInstalled('dgtlss/warden')) {
             return InstalledVersions::getPrettyVersion('dgtlss/warden') ?? 'unknown';
         }

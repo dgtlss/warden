@@ -6,6 +6,7 @@ namespace Dgtlss\Warden\Services\Audits;
 
 use Dgtlss\Warden\Contracts\AuditServiceInterface;
 use Dgtlss\Warden\Enums\Severity;
+use Dgtlss\Warden\Support\Paths;
 use Dgtlss\Warden\ValueObjects\AuditContext;
 use Dgtlss\Warden\ValueObjects\AuditResult;
 use Dgtlss\Warden\ValueObjects\Finding;
@@ -22,7 +23,7 @@ class LaravelConfigAuditService implements AuditServiceInterface
 
     public function run(AuditContext $auditContext): AuditResult
     {
-        $findings = $this->trackedEnvironmentFindings();
+        $findings = $this->trackedEnvironmentFindings($auditContext->timeout);
         if ($auditContext->profile !== 'production') {
             return AuditResult::complete($this->getName(), $findings);
         }
@@ -33,11 +34,12 @@ class LaravelConfigAuditService implements AuditServiceInterface
             ...$this->sessionFindings(),
             ...$this->corsFindings(),
             ...$this->toolingFindings(),
+            ...(new LaravelReview())->findings(),
         ]);
     }
 
     /** @return list<Finding> */
-    private function trackedEnvironmentFindings(): array
+    private function trackedEnvironmentFindings(int $timeout): array
     {
         $envPath = realpath(app()->environmentFilePath());
         if ($envPath === false || !is_file($envPath)) {
@@ -45,7 +47,7 @@ class LaravelConfigAuditService implements AuditServiceInterface
         }
 
         $repository = new Process(['git', 'rev-parse', '--show-toplevel'], base_path());
-        $repository->run();
+        $repository->setTimeout($timeout)->run();
         if (!$repository->isSuccessful()) {
             return [];
         }
@@ -57,12 +59,11 @@ class LaravelConfigAuditService implements AuditServiceInterface
 
         $path = substr($envPath, strlen($root));
         $process = new Process(['git', '--literal-pathspecs', 'ls-files', '--error-unmatch', '--', $path], $root);
-        $process->run();
+        $process->setTimeout($timeout)->run();
         if (!$process->isSuccessful()) {
             return [];
         }
 
-        $applicationRoot = rtrim(realpath(base_path()) ?: base_path(), DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR;
 
         return [new Finding(
             id: 'laravel.env.tracked',
@@ -71,7 +72,7 @@ class LaravelConfigAuditService implements AuditServiceInterface
             severity: Severity::Critical,
             description: sprintf('%s is present in the Git index and may expose application secrets.', $path),
             remediation: 'Remove the environment file from Git history and rotate every exposed secret.',
-            path: str_starts_with($envPath, $applicationRoot) ? substr($envPath, strlen($applicationRoot)) : $envPath,
+            path: Paths::relative($envPath),
         )];
     }
 

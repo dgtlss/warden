@@ -37,6 +37,7 @@ final class AuditReportTest extends TestCase
         );
 
         self::assertSame(1, $report->exitCode('low'));
+        self::assertSame(1, $report->exitCode('medium'));
         self::assertSame(0, $report->exitCode('high'));
         self::assertSame(0, $report->exitCode('never'));
 

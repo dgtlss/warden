@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="465" height="100" viewBox="0 0 465 100" role="img" aria-label="Warden">
+  <path class="fold" fill="#08B697" d="M19 13.49 50 28 81 13.49 82 23 50 38 18 23Z"/>
+  <path class="wings" fill="#00796B" d="M3 6 24 15.83Q26 36 34 51L50 28 66 51Q74 36 76 15.83L97 6C96 40 86 63 66 80L50 58 34 80C14 63 4 40 3 6Z"/>
+  <path class="tip" fill="#08B697" d="M40 85 50 71 60 85Q56 89 50 92Q44 89 40 85Z"/>
+  <g class="wordmark" transform="translate(118 16)" fill="#0C131E" fill-rule="evenodd">
+    <path d="M0 0H15L26 43 39 0H51L64 43 75 0H90L72 64H57L45 24 33 64H18Z"/>
+    <path transform="translate(89)" d="M38 16H51V64H38V58C35 62 30 65 23 65C10 65 0 55 0 40S10 15 23 15C30 15 35 18 38 22ZM26 27C19 27 14 32 14 40S19 53 26 53 38 48 38 40 33 27 26 27Z"/>
+    <path transform="translate(148)" d="M0 16H13V25Q18 14 31 15V29H27Q14 29 14 44V64H0Z"/>
+    <path transform="translate(184)" d="M38 -2H51V64H38V58C35 62 30 65 23 65C10 65 0 55 0 40S10 15 23 15C30 15 35 18 38 22ZM26 27C19 27 14 32 14 40S19 53 26 53 38 48 38 40 33 27 26 27Z"/>
+    <path transform="translate(242)" d="M49 44H14Q16 54 26 54Q33 54 37 48L48 52Q42 65 25 65C10 65 0 55 0 40C0 26 10 15 25 15C40 15 49 25 49 40ZM14 35H36Q34 26 25 26Q16 26 14 35Z"/>
+    <path transform="translate(298)" d="M0 16H13V22Q18 15 28 15C39 15 46 22 46 35V64H32V37Q32 27 23 27Q14 27 14 38V64H0Z"/>
+  </g>
+</svg>

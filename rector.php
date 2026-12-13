@@ -8,7 +8,6 @@ return RectorConfig::configure()
     ->withPreparedSets(
         codeQuality: true,
         codingStyle: true,
-        naming: true,
         deadCode: true,
     )
     ->withPaths([

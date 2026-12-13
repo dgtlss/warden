@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100" role="img" aria-label="Warden">
+  <defs>
+    <linearGradient id="warden-mint" x2="0" y2="1">
+      <stop stop-color="#91FFE0"/>
+      <stop offset="1" stop-color="#29D6B3"/>
+    </linearGradient>
+  </defs>
+  <path class="fold" fill="#099589" d="M19 13.49 50 28 81 13.49 82 23 50 38 18 23Z"/>
+  <path class="wings" fill="url(#warden-mint)" d="M3 6 24 15.83Q26 36 34 51L50 28 66 51Q74 36 76 15.83L97 6C96 40 86 63 66 80L50 58 34 80C14 63 4 40 3 6Z"/>
+  <path class="tip" fill="#17C7A9" d="M40 85 50 71 60 85Q56 89 50 92Q44 89 40 85Z"/>
+</svg>

@@ -18,6 +18,13 @@ final class AuthorizationAuditServiceTest extends TestCase
 
     private string $temporaryBasePath;
 
+    public function testUnrelatedLargeJsonDoesNotFailAuthorization(): void
+    {
+        $this->write('app/Example.php', '<?php class Example {}');
+        $this->write('app/data.json', str_repeat(' ', 1024 * 1024 + 1));
+        self::assertSame(['scanned' => 1, 'skipped' => 0, 'errors' => 0], $this->runAudit()->coverage);
+    }
+
     public function testPluralNestedAndVariadicResourceFormsCannotSkipProtectionChecks(): void
     {
         config(['warden.audits.authorization.routes' => ['admin/*' => ['auth']], 'warden.audits.authorization.sensitive_actions' => []]);

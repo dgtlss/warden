@@ -57,7 +57,7 @@ class ComposerAuditService implements AuditServiceInterface
             return AuditResult::failed($this->getName(), 'malformed_output', $jsonException->getMessage());
         }
 
-        if (!is_array($decoded)) {
+        if (!is_array($decoded) || !$this->validResponse($decoded)) {
             return AuditResult::failed($this->getName(), 'malformed_output', 'Composer audit returned an unexpected JSON value.');
         }
 
@@ -76,6 +76,38 @@ class ComposerAuditService implements AuditServiceInterface
         }
 
         return AuditResult::complete($this->getName(), $findings);
+    }
+
+    /** @param array<mixed> $data */
+    private function validResponse(array $data): bool
+    {
+        if (!is_array($data['advisories'] ?? null)) {
+            return false;
+        }
+        foreach ($data['advisories'] as $package => $issues) {
+            if (!is_string($package) || !is_array($issues) || $issues === []) {
+                return false;
+            }
+            foreach ($issues as $issue) {
+                if (!is_array($issue) || $this->stringValue($issue['advisoryId'] ?? $issue['cve'] ?? $issue['title'] ?? null) === null) {
+                    return false;
+                }
+            }
+        }
+        foreach (['abandoned', 'malware', 'malicious'] as $field) {
+            if (!array_key_exists($field, $data)) {
+                continue;
+            }
+            if (!is_array($data[$field])) {
+                return false;
+            }
+            foreach ($data[$field] as $package => $value) {
+                if (!is_string($package) || ($field === 'abandoned' && $value !== null && !is_string($value))) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     /** @param list<string> $command */

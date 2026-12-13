@@ -9,6 +9,7 @@ use DOMDocument;
 use Dgtlss\Warden\Enums\Severity;
 use Dgtlss\Warden\Reporters\ConsoleReporter;
 use Dgtlss\Warden\Reporters\GitLabReporter;
+use Dgtlss\Warden\Reporters\HtmlReporter;
 use Dgtlss\Warden\Reporters\JsonReporter;
 use Dgtlss\Warden\Reporters\JunitReporter;
 use Dgtlss\Warden\Reporters\SarifReporter;
@@ -21,6 +22,65 @@ use PHPUnit\Framework\TestCase;
 
 final class ReporterTest extends TestCase
 {
+    public function testCompleteJunitReportMatchesGoldenFile(): void
+    {
+        $report = new AuditReport(new AuditContext(), [AuditResult::complete('source')]);
+        self::assertStringEqualsFile(__DIR__.'/../Fixtures/report.junit.xml', (new JunitReporter())->format($report));
+    }
+
+    public function testOfflineHtmlEscapesAllEvidenceAndShowsIncompleteScans(): void
+    {
+        $finding = new Finding('fixture', 'test', '<script>alert(1)</script>', Severity::High, '<img src=x>', path: 'test.php');
+        $report = new AuditReport(new AuditContext(), [AuditResult::failed('test', 'failure', '<script>')->withFindings([$finding])]);
+        $html = (new HtmlReporter())->format($report);
+        self::assertStringContainsString('Scan incomplete', $html);
+        self::assertStringContainsString('&lt;img src=x&gt;', $html);
+        self::assertStringNotContainsString('<script>alert', $html);
+        self::assertStringContainsString($finding->fingerprint(), $html);
+        self::assertStringContainsString('Content-Security-Policy', $html);
+    }
+
+    public function testHtmlSeparatesNewOccurrencesAndAllowsOnlyTheEmbeddedScript(): void
+    {
+        $existing = new Finding('rule', 'source', 'Check', Severity::High, 'Check', path: 'old.php');
+        $introduced = new Finding('rule', 'source', 'Check', Severity::High, 'Check', path: 'new.php');
+        $report = new AuditReport(new AuditContext(), [AuditResult::complete('source', [$existing, $introduced])]);
+        $html = (new HtmlReporter())->format($report->withIntroducedFindings([$introduced]));
+
+        self::assertStringContainsString('Gate failed', $html);
+        self::assertSame(2, substr_count($html, '<details '));
+        self::assertSame(1, substr_count($html, 'data-fails="1"'));
+        self::assertStringContainsString('Existing', $html);
+        $below = (new HtmlReporter())->format($report->withIntroducedFindings([$introduced])->withGate('critical'));
+        self::assertStringContainsString('Below threshold', $below);
+        self::assertStringNotContainsString('Existing', $below);
+        self::assertLessThan(strpos($html, 'old.php'), strpos($html, 'new.php'));
+        self::assertSame(1, preg_match('~<script>(.*?)</script>~s', $html, $matches));
+        self::assertStringContainsString("script-src 'sha256-" . base64_encode(hash('sha256', $matches[1], true)) . "'", $html);
+        self::assertStringContainsString('Gate passed', (new HtmlReporter())->format($report->withGate('never')));
+    }
+
+    public function testHtmlKeepsAllOccurrencesReadableOfflineAndCountsFailingFindings(): void
+    {
+        $first = new Finding('rule', 'source', 'Check', Severity::High, 'Check', 'Fix it', path: 'a.php', line: 4);
+        $second = new Finding('rule', 'source', 'Check', Severity::High, 'Check', 'Fix it', path: 'b.php', line: 9);
+        $low = new Finding('other', 'source', 'Review', Severity::Low, 'Review', path: 'c.php');
+        $report = new AuditReport(new AuditContext(), [AuditResult::complete('source', [$first, $second, $low])]);
+        $html = (new HtmlReporter())->format($report->withGate('high'));
+
+        self::assertStringContainsString('Resolve 2 findings to pass the gate.', $html);
+        self::assertSame(2, substr_count($html, '<details open'));
+        self::assertStringContainsString('2 occurrences', $html);
+        self::assertSame(1, substr_count($html, 'Fix it'));
+        self::assertStringContainsString('a.php:4', $html);
+        self::assertStringContainsString('b.php:9', $html);
+        self::assertStringContainsString('Below threshold', $html);
+        self::assertStringContainsString('id="gateOnly"', $html);
+        self::assertStringNotContainsString('id="gateOnly"', (new HtmlReporter())->format($report->withGate('never')));
+        self::assertSame(1, preg_match('~<style>(.*?)</style>~s', $html, $matches));
+        self::assertStringContainsString("style-src 'sha256-" . base64_encode(hash('sha256', $matches[1], true)) . "'", $html);
+    }
+
     public function testJunitFailuresFollowEveryGateThresholdAndKeepErrors(): void
     {
         foreach (['low', 'medium', 'high', 'critical', 'never'] as $threshold) {
@@ -80,8 +140,8 @@ final class ReporterTest extends TestCase
     {
         yield 'SARIF 2.1.0' => [SarifReporter::class, 'version', '2.1.0'];
         yield 'GitLab 15.2.4' => [GitLabReporter::class, 'version', '15.2.4'];
-        yield 'Warden analyzer version' => [GitLabReporter::class, 'scan.analyzer.version', '2.3.0'];
-        yield 'Warden scanner version' => [GitLabReporter::class, 'scan.scanner.version', '2.3.0'];
+        yield 'Warden analyzer version' => [GitLabReporter::class, 'scan.analyzer.version', (new AuditReport(new AuditContext(), []))->wardenVersion()];
+        yield 'Warden scanner version' => [GitLabReporter::class, 'scan.scanner.version', (new AuditReport(new AuditContext(), []))->wardenVersion()];
     }
 
     public function testJunitIsValidXmlAndRepresentsFindingsAsFailures(): void
@@ -126,7 +186,7 @@ final class ReporterTest extends TestCase
 
         $output = (new ConsoleReporter())->format($auditReport);
 
-        self::assertStringContainsString('WARDEN 2.3.0  SECURITY AUDIT', $output);
+        self::assertStringContainsString('WARDEN ' . (new AuditReport(new AuditContext(), []))->wardenVersion() . '  SECURITY AUDIT', $output);
         self::assertStringContainsString('2 active findings', $output);
         self::assertStringContainsString('CHECK RESULTS', $output);
         self::assertStringContainsString('CHECK                RESULT        SEVERITY', $output);

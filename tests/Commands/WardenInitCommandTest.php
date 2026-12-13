@@ -94,10 +94,37 @@ final class WardenInitCommandTest extends TestCase
             }
         }
 
+        self::assertContains('warden-summary.md', $pipeline['warden']['artifacts']['paths']);
+        self::assertStringContainsString('--report=markdown:warden-summary.md', implode("\n", $pipeline['warden']['script']));
+        self::assertSame('Warden security review', $pipeline['warden']['artifacts']['expose_as']);
+        self::assertContains('warden.html', $pipeline['warden']['artifacts']['paths']);
+        self::assertStringContainsString('--report=html:warden.html', implode("\n", $pipeline['warden']['script']));
         self::assertSame('always', $pipeline['warden']['artifacts']['when']);
         self::assertSame(1, substr_count(implode("\n", $pipeline['warden']['script']), 'warden:audit'));
         self::assertStringContainsString('--report=json-v2.1:warden.json', implode("\n", $pipeline['warden']['script']));
         self::assertStringContainsString('--report=junit:', implode("\n", $pipeline['warden']['script']));
+    }
+
+    public function testGitlabSummaryAcceptsAnOptionalBaseWithoutChangingTheGate(): void
+    {
+        self::assertSame(0, Artisan::call('warden:init', ['--ci' => 'gitlab']));
+        $job = \Symfony\Component\Yaml\Yaml::parseFile(base_path('.gitlab/warden.yml'))['warden'];
+        mkdir(base_path('bin'));
+        file_put_contents(base_path('bin/php'), "#!/bin/sh\nprintf '%s\\n' \"\$@\"\nexit 1\n");
+        chmod(base_path('bin/php'), 0755);
+        foreach (['', '/trusted/base report.json'] as $base) {
+            $run = new \Symfony\Component\Process\Process(['sh', '-ec', $job['script'][1]], base_path(), [
+                'PATH' => base_path('bin') . ':' . getenv('PATH'),
+                'CI_PIPELINE_SOURCE' => 'merge_request_event',
+                'WARDEN_BASE_REPORT' => $base,
+            ]);
+            self::assertSame(1, $run->run());
+            $args = explode("\n", $run->getOutput());
+            self::assertContains('--report=markdown:warden-summary.md', $args);
+            self::assertNotContains('--only-new', $args);
+            self::assertSame($base !== '', in_array('--compare-to=' . $base, $args, true));
+            self::assertSame($base !== '', in_array('--comparison-version=2', $args, true));
+        }
     }
 
     public function testGithubSummaryExecutesWithMissingAndIncompleteReports(): void
@@ -105,7 +132,11 @@ final class WardenInitCommandTest extends TestCase
         self::assertSame(0, Artisan::call('warden:init', ['--ci' => 'github']));
         $workflow = \Symfony\Component\Yaml\Yaml::parseFile(base_path('.github/workflows/warden.yml'));
         $steps = array_column($workflow['jobs']['warden']['steps'], null, 'name');
+        self::assertStringContainsString('--report=markdown:warden-summary.md', $steps['Run Warden']['run']);
+        self::assertStringContainsString('warden-summary.md', $steps['Retain Warden reports']['with']['path']);
         self::assertStringContainsString('--report=json-v2.1:warden.json', $steps['Run Warden']['run']);
+        self::assertStringContainsString('--report=html:warden.html', $steps['Run Warden']['run']);
+        self::assertStringContainsString('warden.html', $steps['Retain Warden reports']['with']['path']);
         self::assertStringContainsString('--report=sarif:', $steps['Run Warden']['run']);
         self::assertSame('always()', $steps['Retain Warden reports']['if']);
         self::assertTrue($steps['Upload SARIF to code scanning (opt-in)']['continue-on-error']);
@@ -131,6 +162,9 @@ final class WardenInitCommandTest extends TestCase
         $process->mustRun();
         self::assertSame('', $process->getErrorOutput());
         self::assertStringContainsString('gate exit: unavailable (legacy report)', file_get_contents($summary));
+        file_put_contents(base_path('warden-summary.md'), '## Warden Security Review');
+        $process->mustRun();
+        self::assertStringEndsWith('## Warden Security Review', file_get_contents($summary));
         self::assertStringContainsString('1 blocking, 0 advisory, 0 errors', file_get_contents($summary));
     }
 

@@ -6,6 +6,7 @@ namespace Dgtlss\Warden\Services\Source;
 
 use Dgtlss\Warden\Enums\Severity;
 use Dgtlss\Warden\Services\RulePolicy;
+use Dgtlss\Warden\Support\Paths;
 use Dgtlss\Warden\ValueObjects\Finding;
 use Symfony\Component\Finder\SplFileInfo;
 
@@ -37,19 +38,24 @@ final class TextSourceAnalyzer
      * @param list<SplFileInfo> $files
      * @return list<Finding>
      */
-    public function secrets(array $files): array
+    public function secrets(array $files, ?SourceWorkspace $workspace = null): array
     {
+        $providers = $this->rulePolicy->enabled('source.secrets.provider-credential');
+        $literals = $this->rulePolicy->enabled('source.secrets.suspicious-literal');
+        if (!$providers && !$literals) {
+            return [];
+        }
         $findings = [];
         foreach ($files as $file) {
             $contents = $file->getContents();
-            $path = $this->relativePath($file);
+            $path = Paths::source($file);
             $nonSecretOffsets = null;
             $offset = 0;
             foreach (explode("\n", $contents) as $index => $line) {
                 $lineOffset = $offset;
                 $offset += strlen($line) + 1;
                 foreach (self::SECRET_PATTERNS as $provider => $pattern) {
-                    if (!$this->rulePolicy->enabled('source.secrets.provider-credential') || preg_match_all($pattern, $line, $providerMatches, PREG_SET_ORDER) < 1) {
+                    if (!$providers || preg_match_all($pattern, $line, $providerMatches, PREG_SET_ORDER) < 1) {
                         continue;
                     }
 
@@ -68,13 +74,13 @@ final class TextSourceAnalyzer
                     }
                 }
 
-                if (!$this->rulePolicy->enabled('source.secrets.suspicious-literal')
+                if (!$literals
                     || preg_match_all(self::SUSPICIOUS_LITERAL_PATTERN, $line, $matches, PREG_SET_ORDER | PREG_OFFSET_CAPTURE) < 1) {
                     continue;
                 }
 
                 foreach ($matches as $match) {
-                    if ($this->rulePolicy->enabled('source.secrets.provider-credential') && $this->isProviderCredential($match[2][0])) {
+                    if ($providers && $this->isProviderCredential($match[2][0])) {
                         continue;
                     }
 
@@ -82,7 +88,7 @@ final class TextSourceAnalyzer
                         continue;
                     }
 
-                    $nonSecretOffsets ??= $this->secretLiteralContext->nonSecretLiteralOffsets($contents, $path);
+                    $nonSecretOffsets ??= $this->secretLiteralContext->nonSecretLiteralOffsets($contents, $path, $workspace);
                     if (isset($nonSecretOffsets[$lineOffset + $match[2][1] - 1])) {
                         continue;
                     }
@@ -115,7 +121,7 @@ final class TextSourceAnalyzer
         $findings = [];
         foreach ($files as $file) {
             $contents = $file->getContents();
-            $path = $this->relativePath($file);
+            $path = Paths::source($file);
             foreach (explode("\n", $contents) as $index => $line) {
                 if ($this->rulePolicy->enabled('source.blade.unescaped-output') && preg_match('/\{!!\s*\$(?!slot\b|attributes\b)([^!]+)!!\}/', $line, $match) === 1) {
                     $findings[] = $this->advisory('source.blade.unescaped-output', 'Blade renders unescaped output', Severity::Medium, 'Unescaped Blade output may render attacker-controlled HTML.', 'Use escaped {{ }} output or sanitize trusted HTML explicitly.', $path, $index + 1, trim($match[1]));
@@ -151,10 +157,5 @@ final class TextSourceAnalyzer
     private function advisory(string $id, string $title, Severity $severity, string $description, string $remediation, string $path, int $line, string $identity): Finding
     {
         return new Finding($id, 'source', $title, $severity, $description, $remediation, path: $path, line: $line, blocking: false, identity: $identity);
-    }
-
-    private function relativePath(SplFileInfo $file): string
-    {
-        return ltrim(str_replace(base_path(), '', $file->getRealPath()), DIRECTORY_SEPARATOR);
     }
 }

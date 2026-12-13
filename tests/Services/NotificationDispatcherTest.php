@@ -16,6 +16,27 @@ use Illuminate\Support\Facades\Mail;
 
 final class NotificationDispatcherTest extends TestCase
 {
+    public function testInjectedChannelCanDeliverAfterAnotherFactoryFails(): void
+    {
+        $channel = $this->createMock(\Dgtlss\Warden\Contracts\ReportNotificationChannel::class);
+        $channel->method('getName')->willReturn('custom');
+        $channel->method('isConfigured')->willReturn(true);
+        $channel->expects(self::once())->method('sendReport');
+        $dispatcher = new NotificationDispatcher([
+            static fn (): never => throw new \RuntimeException('Unable to initialize channel'),
+            static fn (): \PHPUnit\Framework\MockObject\MockObject => $channel,
+        ]);
+        $warnings = $dispatcher->send($this->report());
+        self::assertCount(1, $warnings);
+        self::assertStringContainsString('Unable to initialize channel', $warnings[0]);
+    }
+
+    public function testMalformedChannelConfigurationIsOnlyAWarning(): void
+    {
+        config(['warden.notifications.email.recipients' => []]);
+        self::assertCount(1, (new NotificationDispatcher())->send($this->report()));
+    }
+
     public function testConfiguredChannelIsDispatchedExactlyOnce(): void
     {
         Http::fake();

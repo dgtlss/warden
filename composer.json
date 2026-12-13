@@ -60,11 +60,15 @@
         "rector/rector": "^2.2",
         "larastan/larastan": "^3.0",
         "orchestra/testbench": "^10.9|^11.0",
-        "phpunit/phpunit": "^11.5|^12.0"
+        "phpunit/phpunit": "^11.5|^12.0",
+        "laravel/pint": "^1.20"
     },
     "scripts": {
         "phpstan": "vendor/bin/phpstan analyse --memory-limit=2G",
         "test": "vendor/bin/phpunit tests/",
+        "pint": "vendor/bin/pint --test src tools",
+        "benchmark": "php tools/benchmark.php",
+        "mutations": "php tools/mutations.php",
         "rector": "vendor/bin/rector process --dry-run --no-progress-bar"
     }
 }

@@ -50,6 +50,51 @@ final class JavaScriptAuditServiceTest extends TestCase
         parent::tearDown();
     }
 
+    public function testYarnFourRecordsAndCleanEmptyOutput(): void
+    {
+        file_put_contents(base_path('package.json'), '{"name":"sample","packageManager":"yarn@4.9.2","dependencies":{"example":"1.0.0"}}');
+        file_put_contents(base_path('yarn.lock'), <<<'YAML'
+__metadata:
+  version: 8
+"example@npm:1.0.0":
+  resolution: "example@npm:1.0.0"
+  version: 1.0.0
+"sample@workspace:.":
+  resolution: "sample@workspace:."
+  dependencies:
+    example: "npm:1.0.0"
+YAML);
+        $json = '{"value":"example","children":{"ID":125,"Issue":"Sample","URL":"https://example.test","Severity":"high","Vulnerable Versions":"<2","Tree Versions":["1.0.0"]}}';
+        $scanner = $this->scanner($json, 1);
+        $result = $scanner->run(new AuditContext());
+        self::assertSame([], $result->errors);
+        self::assertSame('yarn.lock', $result->findings[0]->path);
+        self::assertSame('1.0.0', $result->findings[0]->metadata['installed_versions']);
+        self::assertSame(['yarn', 'npm', 'audit', '--all', '--recursive', '--environment', 'production', '--no-deprecations', '--json'], $scanner->command);
+        self::assertTrue($this->scanner('')->run(new AuditContext(scope: 'all'))->succeeded());
+        self::assertFalse($this->scanner('invalid')->run(new AuditContext())->succeeded());
+        self::assertFalse($this->scanner('', 1)->run(new AuditContext())->succeeded());
+        file_put_contents(base_path('.yarnrc.yml'), 'plugins: []');
+        $blocked = $this->scanner('');
+        self::assertFalse($blocked->run(new AuditContext())->succeeded());
+        self::assertSame([], $blocked->command);
+    }
+
+    public function testNpmWorkspaceManifestsMustMatchTheLock(): void
+    {
+        mkdir(base_path('packages/child'), 0755, true);
+        $child = ['name' => 'child', 'dependencies' => ['example' => '1.0.0']];
+        $root = ['workspaces' => ['packages/*']];
+        file_put_contents(base_path('package.json'), json_encode($root));
+        file_put_contents(base_path('packages/child/package.json'), json_encode($child));
+        file_put_contents(base_path('package-lock.json'), json_encode(['lockfileVersion' => 3, 'packages' => ['' => $root, 'packages/child' => $child]]));
+        $service = new SupplyChainAuditService();
+        self::assertSame([], $service->run(new AuditContext())->errors);
+        $child['dependencies']['example'] = '2.0.0';
+        file_put_contents(base_path('packages/child/package.json'), json_encode($child));
+        self::assertContains('supply-chain.javascript-lock.stale', array_column($service->run(new AuditContext())->findings, 'id'));
+    }
+
     #[DataProvider('scopes')]
     public function testNativeCommandsRespectManagerAndScope(string $manager, string $scope): void
     {
@@ -156,6 +201,7 @@ final class JavaScriptAuditServiceTest extends TestCase
         yield 'npm missing vulnerabilities' => ['npm', '{}', 0];
         yield 'npm invalid vulnerability' => ['npm', '{"vulnerabilities":{"example":null}}', 0];
         yield 'npm invalid severity' => ['npm', '{"vulnerabilities":{"example":{"severity":"unexpected"}}}', 0];
+        yield 'npm invalid nested severity' => ['npm', '{"vulnerabilities":{"example":{"severity":"high","via":[{"severity":false}]}}}', 1];
         yield 'npm invalid advisory' => ['npm', '{"vulnerabilities":{"example":{"severity":"high","via":[42]}}}', 1];
         yield 'pnpm missing advisories' => ['pnpm', '{}', 0];
         yield 'pnpm invalid advisory' => ['pnpm', '{"advisories":{"1":{"title":"missing required fields"}}}', 1];
@@ -257,7 +303,7 @@ final class JavaScriptAuditServiceTest extends TestCase
         yield 'ambiguous without declaration' => [['package-lock.json', 'pnpm-lock.yaml'], null];
         yield 'ambiguous with declaration' => [['package-lock.json', 'bun.lock'], 'bun@1.3.14'];
         yield 'manager mismatch' => [['package-lock.json'], 'pnpm@10.33.2'];
-        yield 'yarn unsupported' => [['yarn.lock'], 'yarn@4.0.0'];
+        yield 'malformed yarn lock' => [['yarn.lock'], 'yarn@4.0.0'];
         yield 'binary bun unsupported' => [['bun.lockb'], 'bun@1.3.14'];
         yield 'malformed declaration' => [['bun.lock'], 'bun'];
     }
@@ -313,6 +359,43 @@ final class JavaScriptAuditServiceTest extends TestCase
         self::assertSame('javascript_lock_unverified', $result->errors[0]->code);
         self::assertStringContainsString('workspaces', $result->errors[0]->message);
         self::assertSame(2, (new AuditReport(new AuditContext(), [$result]))->exitCode());
+    }
+
+    public function testPnpmWorkspaceChecksChildSpecifiersAndUnmatchedImporters(): void
+    {
+        $this->project('pnpm');
+        mkdir(base_path('packages/child'), 0755, true);
+        file_put_contents(base_path('packages/child/package.json'), '{"name":"child","dependencies":{"example":"^1.0.0"}}');
+        file_put_contents(base_path('pnpm-workspace.yaml'), "packages:\n  - 'packages/*'\n");
+        $lock = base_path('pnpm-lock.yaml');
+        $child = "  packages/child:\n    dependencies:\n      example:\n        specifier: ^1.0.0\n        version: 1.0.0\n";
+        file_put_contents($lock, str_replace('packages: {}', $child . 'packages: {}', file_get_contents($lock)));
+        $service = new SupplyChainAuditService();
+        $clean = $service->run(new AuditContext());
+        self::assertSame([], $clean->errors);
+        self::assertNotContains('supply-chain.javascript-lock.stale', array_column($clean->findings, 'id'));
+
+        file_put_contents(base_path('packages/child/package.json'), '{"name":"child","dependencies":{"example":"^2.0.0"}}');
+        $stale = $service->run(new AuditContext());
+        self::assertContains('supply-chain.javascript-lock.stale', array_column($stale->findings, 'id'));
+        unlink(base_path('packages/child/package.json'));
+        self::assertSame('javascript_lock_unverified', $service->run(new AuditContext())->errors[0]->code);
+    }
+
+    public function testNpmGuidanceKeepsParentUpgradeSeparateFromTheAffectedPackage(): void
+    {
+        $this->project('npm');
+        $output = json_encode(['vulnerabilities' => ['child' => [
+            'severity' => 'info', 'range' => '<2',
+            'fixAvailable' => ['name' => 'parent', 'version' => '4.0.0', 'isSemVerMajor' => true],
+        ]]], JSON_THROW_ON_ERROR);
+        $finding = $this->scanner($output, 1)->run(new AuditContext())->findings[0];
+        self::assertSame('child', $finding->package);
+        self::assertSame('low', $finding->severity->value);
+        self::assertSame('parent', $finding->metadata['upgrade_package']);
+        self::assertTrue($finding->metadata['upgrade_major']);
+        self::assertStringContainsString('parent@4.0.0', $finding->remediation);
+        self::assertStringContainsString('breaking changes', $finding->remediation);
     }
 
     public function testPnpmWorkspaceImportersCannotBeMistakenForRootOnlyCoverage(): void

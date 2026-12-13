@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Dgtlss\Warden\Notifications\Channels;
 
 use Dgtlss\Warden\Contracts\ReportNotificationChannel;
@@ -71,13 +73,13 @@ class SlackChannel implements ReportNotificationChannel
         }
 
         $blocks = $this->buildFindingsBlocks($findings);
-        
+
         $appName = config('warden.app_name', 'Application');
-        
+
         if ($this->webhookUrl === null) {
             return;
         }
-        
+
         Http::post($this->webhookUrl, [
             'blocks' => $blocks,
             'text' => sprintf('🚨 [%s] Warden Security Audit: %d vulnerabilities found', $appName, count($findings))
@@ -92,13 +94,13 @@ class SlackChannel implements ReportNotificationChannel
         }
 
         $blocks = $this->buildAbandonedPackagesBlocks($abandonedPackages);
-        
+
         $appName = config('warden.app_name', 'Application');
-        
+
         if ($this->webhookUrl === null) {
             return;
         }
-        
+
         Http::post($this->webhookUrl, [
             'blocks' => $blocks,
             'text' => sprintf('⚠️ [%s] Warden Audit: %d abandoned packages found', $appName, count($abandonedPackages))
@@ -122,7 +124,7 @@ class SlackChannel implements ReportNotificationChannel
     protected function buildFindingsBlocks(array $findings): array
     {
         $appName = config('warden.app_name', 'Application');
-        
+
         $blocks = [
             [
                 'type' => 'header',
@@ -218,7 +220,7 @@ class SlackChannel implements ReportNotificationChannel
     protected function buildAbandonedPackagesBlocks(array $abandonedPackages): array
     {
         $appName = config('warden.app_name', 'Application');
-        
+
         $blocks = [
             [
                 'type' => 'header',

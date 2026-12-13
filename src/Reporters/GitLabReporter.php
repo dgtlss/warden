@@ -15,7 +15,7 @@ final class GitLabReporter implements ReportFormatter
     public function format(AuditReport $auditReport): string
     {
         $timestamp = ($auditReport->scannedAt ?? now())->format('Y-m-d\TH:i:s');
-        $version = '2.3.0';
+        $version = $auditReport->wardenVersion();
         $component = [
             'id' => 'warden',
             'name' => 'Warden',
@@ -38,7 +38,7 @@ final class GitLabReporter implements ReportFormatter
                     'value' => sprintf('%s: %s', $error->code, $error->message),
                 ], $auditReport->errors()),
             ],
-            'vulnerabilities' => array_map(fn (Finding $finding): array => $this->vulnerability($finding), $auditReport->findings()),
+            'vulnerabilities' => array_map(fn (Finding $finding): array => $this->vulnerability($finding, $auditReport->redacted), $auditReport->findings()),
             'dependency_files' => $this->dependencyFiles($auditReport),
         ];
 
@@ -46,9 +46,9 @@ final class GitLabReporter implements ReportFormatter
     }
 
     /** @return array<string, mixed> */
-    private function vulnerability(Finding $finding): array
+    private function vulnerability(Finding $finding, bool $redacted): array
     {
-        $path = $finding->path ?? ($finding->source === 'npm' ? 'package-lock.json' : 'composer.lock');
+        $path = $redacted ? 'redacted' : $finding->path ?? ($finding->source === 'npm' ? 'package-lock.json' : 'composer.lock');
         $identifier = $finding->reference ?? $finding->id;
         $identifierData = [
             'type' => str_contains(strtoupper($identifier), 'CVE-') ? 'cve' : 'warden',
@@ -106,6 +106,7 @@ final class GitLabReporter implements ReportFormatter
                     'package-lock.json', 'npm-shrinkwrap.json' => 'npm',
                     'pnpm-lock.yaml' => 'pnpm',
                     'bun.lock' => 'bun',
+                    'yarn.lock' => 'yarn',
                     default => 'composer',
                 },
                 'dependencies' => $dependencies,

@@ -1,6 +1,6 @@
 # Developer security workflow
 
-Warden supports full-report PR comparisons, pre-install inspection, Laravel authorization review, actionable Composer guidance, and native npm, pnpm and Bun audits. Existing audit JSON schemas and exit codes remain compatible.
+Warden supports full-report PR comparisons, pre-install inspection, Laravel authorization review, actionable Composer guidance, and native npm, pnpm, Bun and Yarn 4 audits. Existing audit JSON schemas and exit codes remain compatible.
 
 ## Compare a PR with its base
 
@@ -26,7 +26,9 @@ The comparison artifact has its own `schema_version: "1.0.0"`, `kind: "warden-co
 
 Both reports must use the same Warden version, profile, dependency scope and audit IDs, with internally consistent completed audits. Regenerate the base report with the same scanner after upgrading. Treat the base artifact as trusted CI input; a contributor-authored JSON file is not an authoritative baseline. The comparison input cannot share a path or hard link with any output.
 
-Newly generated GitHub workflows automatically retrieve the report from a completed push run in the same repository at the exact PR base commit. They use the introduced-finding gate for PRs when that artifact exists, preserve full reports, and retain the comparison artifact. With no completed base run, the full gate applies. Missing/corrupt artifacts and incompatible reports fail explicitly. Pushes, daily scheduled scans and manual runs retain the full gate, so unchanged dependencies are still checked for newly disclosed advisories. Existing workflows are preserved; review and regenerate Warden-owned files with `warden:init --ci=github --force` when ready. GitLab and other CI systems can pass their trusted base artifact using the same CLI options.
+Use `--comparison-version=2` for the [2.0.0 comparison schema](../resources/schemas/warden-comparison-2.0.0.json). This version distinguishes newly suppressed, reactivated and escalated findings. Both versions exclude newly suppressed findings from the resolved count. With `--only-new`, reactivated and escalated findings participate in the gate alongside new findings.
+
+Newly generated GitHub workflows use version 2 comparisons and automatically retrieve the report from a completed push run in the same repository at the exact PR base commit. They use the introduced-finding gate for PRs when that artifact exists, preserve full reports, and retain the comparison artifact. With no completed base run, the full gate applies. Missing/corrupt artifacts and incompatible reports fail explicitly. Pushes, daily scheduled scans and manual runs retain the full gate, so unchanged dependencies are still checked for newly disclosed advisories. Existing workflows are preserved; review and regenerate Warden-owned files with `warden:init --ci=github --force` when ready. GitLab and other CI systems can pass their trusted base artifact using the same CLI options.
 
 ## Inspect before installing
 
@@ -91,9 +93,17 @@ Warden uses read-only `composer show` with plugins/scripts disabled to obtain pu
 
 ## Audit JavaScript dependencies
 
-The existing audit ID remains `npm` for compatibility, including `--only=npm` and `--skip=npm`. It selects npm, pnpm or Bun using the lockfile and optional `package.json` `packageManager` field. npm shrinkwrap retains precedence over package-lock. Multiple package-manager lockfiles, contradictory declarations and missing selected lockfiles produce explicit errors.
+The existing audit ID remains `npm` for compatibility, including `--only=npm` and `--skip=npm`. It selects npm, pnpm, Bun or Yarn 4 using the lockfile and optional `package.json` `packageManager` field. npm shrinkwrap retains precedence over package-lock. Multiple package-manager lockfiles, contradictory declarations and missing selected lockfiles produce explicit errors.
 
-Supported inputs are modern npm lockfile versions 2/3, pnpm root-importer YAML lockfile version 9, and modern text `bun.lock`. Binary `bun.lockb` and Yarn are unsupported. Bun workspace audits currently return an incomplete error because production reachability cannot be verified; pnpm's native audit covers its lockfile's workspace graph. Install the matching native executable in CI and pin the intended version; Warden runs only its audit command, with explicit production/all filtering, and never installs JavaScript dependencies or enables automatic package-manager downloads. Native scope and hook-isolation tests cover pnpm 10.33.2 and 12.27.0, including conflicting local scope settings.
+Supported inputs include npm lockfile versions 2/3, pnpm YAML lockfile version 9, text `bun.lock` and Yarn 4 locks (version 8). Binary `bun.lockb` and classic Yarn locks return exit 2.
+
+For npm and pnpm workspaces, Warden checks literal child paths and single-level patterns such as `packages/*` against lockfile membership and dependency declarations. Declare npm paths in `package.json` and pnpm paths under `packages` in `pnpm-workspace.yaml`. A stale child dependency declaration produces a finding. Missing pnpm importers, complex globs, nested workspaces, pnpm local links and catalog references require separate validation and produce incomplete coverage.
+
+Run `warden:doctor` to check local tool versions. Newly generated GitHub and GitLab pipelines print the selected JavaScript CLI version. For npm advisories, `metadata.upgrade_package` and `metadata.upgrade_version` capture an explicit scanner suggestion when available. The suggested package may be a parent. Review `upgrade_major` and test compatibility. Native advisories can also include reported patched ranges or installed Yarn tree versions. Warden never installs these upgrades.
+
+Yarn support uses [Yarn’s native npm audit](https://yarnpkg.com/cli/npm/audit). Warden verifies one root workspace with registry dependencies. Root peer dependencies, optional dependencies, resolutions, extra workspaces and project or ancestor Yarn configuration prevent verification. Treat these cases as incomplete scans.
+
+Bun workspace audits currently return an incomplete error because production reachability cannot be verified; pnpm's native audit covers its lockfile's workspace graph. Install the matching native executable in CI and pin the intended version; Warden runs only its audit command, with explicit production/all filtering, and never installs JavaScript dependencies or enables automatic package-manager downloads. Native scope and hook-isolation tests cover pnpm 10.33.2 and 12.27.0, including conflicting local scope settings.
 
 Bun 1.3.14 has two additional coverage limitations: it silently omits packages assigned to separate registries, and its production traversal conflates locked versions sharing a package name. Warden therefore returns incomplete before execution when registry coverage cannot be verified or a production lock contains duplicate package names. `--scope=all` remains available for duplicate-name layouts, subject to the other coverage checks. Non-registry dependencies and explicit package registry/tarball URLs are also unverified. Any project, ancestor, or user Bun TOML configuration currently makes coverage unverified because Warden does not include a TOML parser; scoped/redirected npm registry configuration is similarly rejected. These checks include HOME/XDG configuration and explicitly configured npm user/global files. They do not certify arbitrary executable wrappers or future native configuration-loading changes.
 

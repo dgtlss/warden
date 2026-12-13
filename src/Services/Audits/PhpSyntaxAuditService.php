@@ -91,7 +91,7 @@ class PhpSyntaxAuditService implements AuditServiceInterface
                 continue;
             }
 
-            $relativePath = ltrim(str_replace(base_path(), '', $file->getPathname()), DIRECTORY_SEPARATOR);
+            $relativePath = $this->relativePath($file->getPathname());
             if ($this->isExcluded($relativePath, $excluded)) {
                 continue;
             }
@@ -120,6 +120,7 @@ class PhpSyntaxAuditService implements AuditServiceInterface
 
     private function relativePath(string $path): string
     {
-        return ltrim(str_replace(base_path(), '', $path), DIRECTORY_SEPARATOR);
+        $root = rtrim(base_path(), DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR;
+        return str_replace('\\', '/', str_starts_with($path, $root) ? substr($path, strlen($root)) : $path);
     }
 }

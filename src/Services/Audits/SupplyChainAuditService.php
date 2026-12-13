@@ -33,7 +33,7 @@ class SupplyChainAuditService implements AuditServiceInterface
             return AuditResult::failed($this->getName(), 'invalid_composer_json', 'composer.json is missing or invalid JSON.');
         }
 
-        [$composerFindings, $composerErrors] = $this->composerValidation();
+        [$composerFindings, $composerErrors] = $this->composerValidation($auditContext->timeout);
         [$javascriptFindings, $javascriptErrors] = $this->javascriptLockFindings();
         $findings = [
             ...$composerFindings,
@@ -46,7 +46,7 @@ class SupplyChainAuditService implements AuditServiceInterface
     }
 
     /** @return array{0: list<Finding>, 1: list<AuditError>} */
-    private function composerValidation(): array
+    private function composerValidation(int $timeout): array
     {
         if (!is_file(base_path('composer.lock'))) {
             return [[new Finding(
@@ -61,7 +61,7 @@ class SupplyChainAuditService implements AuditServiceInterface
         }
 
         $process = $this->createComposerValidationProcess();
-        $process->run();
+        $process->setTimeout($timeout)->run();
         if ($process->isSuccessful()) {
             return [[], []];
         }
@@ -91,9 +91,6 @@ class SupplyChainAuditService implements AuditServiceInterface
         return new Process(
             ['composer', 'validate', '--no-check-publish', '--no-interaction'],
             base_path(),
-            null,
-            null,
-            60,
         );
     }
 

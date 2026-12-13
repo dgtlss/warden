@@ -16,6 +16,67 @@ use PHPUnit\Framework\TestCase;
 
 final class ReportComparisonServiceTest extends TestCase
 {
+    public function testSuppressedFindingsAreNotResolvedAndV2PreservesGateDecisions(): void
+    {
+        $service = new ReportComparisonService();
+        $ignored = $this->finding('ignored');
+        $active = $this->finding('active');
+        $before = $this->data(new AuditReport(new AuditContext(), [
+            AuditResult::complete('test', [$active, $this->finding('same', Severity::Low)]),
+        ], [$ignored]));
+        $after = new AuditReport(new AuditContext(), [
+            AuditResult::complete('test', [$ignored, $this->finding('same', Severity::High)]),
+        ], [$active]);
+        $legacy = $service->compare($before, $after);
+        self::assertSame(0, $legacy['summary']['resolved']);
+        self::assertSame(2, $legacy['summary']['introduced']);
+        $result = $service->compare($before, $after, true);
+        self::assertSame(['introduced' => 0, 'existing' => 0, 'resolved' => 0, 'suppressed' => 1, 'reactivated' => 1, 'escalated' => 1], $result['summary']);
+        $gated = $service->applyGate($after, $result);
+        self::assertCount(2, $gated->introducedFindings);
+        self::assertSame(1, $gated->exitCode());
+        $schema = json_decode(file_get_contents(dirname(__DIR__, 2).'/resources/schemas/warden-comparison-2.0.0.json'));
+        self::assertTrue((new \Opis\JsonSchema\Validator())->validate(json_decode(json_encode($result)), $schema)->isValid());
+    }
+
+    public function testContinuingIgnoredOccurrenceDoesNotMaskAResolutionOrNewFinding(): void
+    {
+        $service = new ReportComparisonService();
+        $finding = $this->finding('duplicate');
+        $both = new AuditReport(new AuditContext(), [AuditResult::complete('test', [$finding])], [$finding]);
+        $ignored = new AuditReport(new AuditContext(), [AuditResult::complete('test')], [$finding]);
+        $removed = $service->compare($this->data($both), $ignored, true);
+        self::assertSame(1, $removed['summary']['resolved']);
+        self::assertSame(0, $removed['summary']['suppressed']);
+        $added = $service->compare($this->data($ignored), $both, true);
+        self::assertSame(1, $added['summary']['introduced']);
+        self::assertSame(0, $added['summary']['reactivated']);
+    }
+
+    public function testTrendsAgreeWithComparisonsAndRestartAgeOnReactivation(): void
+    {
+        $service = new ReportComparisonService();
+        $item = $this->finding('example', Severity::Low);
+        $snapshots = [
+            [[$item], []], [[$item], []], [[], [$item]], [[$item], []],
+            [[$this->finding('example', Severity::High)], []],
+        ];
+        $reports = [];
+        foreach ($snapshots as $index => [$active, $ignored]) {
+            $report = new AuditReport(new AuditContext(), [AuditResult::complete('test', $active)], $ignored);
+            $reports[] = [...$this->data($report), 'time' => \Carbon\CarbonImmutable::parse('2026-01-01')->addDays($index)];
+        }
+        $rows = (new \Dgtlss\Warden\Services\ReportHistory($service))->trends($reports);
+        self::assertSame([0, 1, 0, 0, 1], array_column($rows, 'oldest_days'));
+        self::assertSame(1, $rows[1]['age_days'][$item->fingerprint()]);
+        self::assertSame(1, $rows[2]['suppressed']);
+        self::assertSame(0, $rows[2]['resolved']);
+        self::assertSame(1, $rows[3]['reactivated']);
+        self::assertSame(-1, $rows[3]['ignored_delta']);
+        self::assertSame(0, $rows[3]['new']);
+        self::assertSame(1, $rows[4]['escalated']);
+    }
+
     public function testComparisonRetainsIntroducedExistingAndResolvedFindings(): void
     {
         $existing = $this->finding('existing');

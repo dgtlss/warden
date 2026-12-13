@@ -41,6 +41,8 @@ return [
         'authorization' => [
             // Explicit route requirements: 'admin/*' => ['auth', 'can:admin'].
             'routes' => [],
+            'public_routes' => [],
+            'api_patterns' => ['api/*'],
             'sensitive_actions' => ['store', 'update', 'destroy'],
             'sensitive_controllers' => ['*Controller'],
         ],
@@ -66,10 +68,15 @@ return [
         'file' => env('WARDEN_BASELINE_FILE', 'warden-baseline.json'),
     ],
 
-    /* Override a built-in rule with enforced, advisory, or off. */
+    /* Choose standard, strict, api or legacy. */
+    'preset' => env('WARDEN_PRESET', 'standard'),
+
+    /* Explicit rule overrides take precedence over the preset. */
     'rule_overrides' => [
         // 'source.blade.unescaped-output' => 'enforced',
     ],
+
+    'source_rules' => [],
 
     'custom_audits' => [
         // \App\Audits\MyCustomAudit::class,

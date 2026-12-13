@@ -101,7 +101,7 @@ final class LaravelConfigAuditServiceTest extends TestCase
 
         self::assertCount(1, $auditResult->findings);
         self::assertSame('laravel.env.tracked', $auditResult->findings[0]->id);
-        self::assertSame($this->app->environmentFilePath(), $auditResult->findings[0]->path);
+        self::assertSame(realpath($this->app->environmentFilePath()), $auditResult->findings[0]->path);
     }
 
     public function testEnvironmentFilenameIsALiteralGitPathspec(): void
@@ -125,9 +125,44 @@ final class LaravelConfigAuditServiceTest extends TestCase
         self::assertTrue($auditResult->succeeded());
     }
 
+    public function testIntegrationReviewRulesAreAdvisory(): void
+    {
+        config([
+            'sanctum' => ['expiration' => null, 'stateful' => ['*.example.test']],
+            'passport' => [], 'horizon' => [], 'pulse' => ['enabled' => true],
+            'filesystems.default' => 'public', 'auth.passwords' => ['users' => ['expire' => 180, 'throttle' => 0]],
+            'logging.default' => 'daily', 'logging.channels.daily.level' => 'debug',
+        ]);
+        $report = (new LaravelConfigAuditService())->run(new AuditContext(profile: 'production'));
+        $advisories = array_column(array_filter($report->findings, static fn ($finding): bool => !$finding->blocking), 'id');
+        foreach (['sanctum.expiration', 'sanctum.stateful', 'passport.lifetime', 'horizon.access', 'pulse.access', 'filesystem.public', 'password.reset', 'logging.debug'] as $name) {
+            self::assertContains('laravel.'.$name, $advisories);
+        }
+    }
+
+    public function testLoggingReviewFollowsOnlyReachableStackMembersAndHandlesCycles(): void
+    {
+        config([
+            'logging.default' => 'stack',
+            'logging.channels' => [
+                'stack' => ['driver' => 'stack', 'channels' => ['parent']],
+                'parent' => ['driver' => 'stack', 'channels' => ['stack', 'daily']],
+                'daily' => ['driver' => 'daily', 'level' => 'DEBUG'],
+                'unused' => ['driver' => 'single', 'level' => 'debug'],
+            ],
+        ]);
+        $service = new LaravelConfigAuditService();
+        $context = new AuditContext(profile: 'production');
+        self::assertContains('laravel.logging.debug', array_column($service->run($context)->findings, 'id'));
+        config(['logging.channels.daily.level' => 'info']);
+        self::assertNotContains('laravel.logging.debug', array_column($service->run($context)->findings, 'id'));
+    }
+
     public function testSecureProductionConfigurationPasses(): void
     {
         config([
+            'logging.default' => 'daily',
+            'logging.channels.daily.level' => 'warning',
             'app.debug' => false,
             'app.key' => 'base64:' . base64_encode(random_bytes(32)),
             'app.cipher' => 'AES-256-CBC',
@@ -181,6 +216,8 @@ final class LaravelConfigAuditServiceTest extends TestCase
         }
 
         config([
+            'logging.default' => 'daily',
+            'logging.channels.daily.level' => 'warning',
             'app.debug' => false,
             'app.key' => 'base64:' . base64_encode(random_bytes(32)),
             'app.cipher' => 'AES-256-CBC',
@@ -201,6 +238,7 @@ final class LaravelConfigAuditServiceTest extends TestCase
             'laravel.debug-tool.telescope-enabled',
             'laravel.debug-tool.debugbar-enabled',
             'laravel.debug-tool.clockwork-enabled',
+            'laravel.telescope.access',
         ], array_map(static fn ($finding): string => $finding->id, $auditResult->findings));
     }
 }

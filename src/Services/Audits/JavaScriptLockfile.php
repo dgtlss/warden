@@ -4,12 +4,17 @@ declare(strict_types=1);
 
 namespace Dgtlss\Warden\Services\Audits;
 
+use Dgtlss\Warden\Services\Dependencies\NpmWorkspaces;
+use Dgtlss\Warden\Services\Dependencies\YarnLock;
 use JsonException;
 use RuntimeException;
 use Symfony\Component\Yaml\Yaml;
 
 final readonly class JavaScriptLockfile
 {
+    use JavaScript\ChecksBunCoverage;
+    use JavaScript\ReadsPnpmImporter;
+
     /** @param array<string, mixed>|null $manifest */
     private function __construct(
         public string $manager,
@@ -23,7 +28,7 @@ final readonly class JavaScriptLockfile
         $manifest = is_file(base_path('package.json')) ? self::readJson('package.json') : null;
         $declared = $manifest['packageManager'] ?? null;
         if ($declared !== null && (!is_string($declared) || preg_match('/^(npm|pnpm|bun|yarn)@\S+$/D', $declared) !== 1)) {
-            throw new RuntimeException('package.json packageManager must identify npm, pnpm, or bun with a version.');
+            throw new RuntimeException('package.json packageManager must identify npm, pnpm, yarn, or bun with a version.');
         }
 
         $manager = is_string($declared) ? explode('@', $declared, 2)[0] : null;
@@ -58,19 +63,28 @@ final readonly class JavaScriptLockfile
 
         $manager ??= 'npm';
         $path = $locks[$manager] ?? null;
-        if ($manager === 'yarn' || $path === 'bun.lockb') {
-            throw new RuntimeException('JavaScript auditing requires an npm lockfile, pnpm-lock.yaml, or modern bun.lock; yarn.lock and binary bun.lockb are unsupported.');
+        if ($path === 'bun.lockb') {
+            throw new RuntimeException('Binary bun.lockb is unsupported. Commit a modern text bun.lock.');
         }
 
         if ($manager !== 'npm' && $manifest === null) {
             throw new RuntimeException(sprintf('package.json is required to audit %s.', $path ?? $manager));
         }
 
+        if ($manager === 'yarn' && $path !== null) {
+            if (is_string($declared) && !str_starts_with($declared, 'yarn@4.')) {
+                throw new RuntimeException('Only Yarn 4 is supported.');
+            }
+            YarnLock::decode((string) @file_get_contents(base_path($path)));
+        }
         return new self($manager, $path, $manifest);
     }
 
     public function auditCoverageProblem(string $scope = 'all'): ?string
     {
+        if ($this->manager === 'yarn' && $this->path !== null) {
+            return $this->synchronizationProblem();
+        }
         if ($this->manager === 'pnpm') {
             if (!empty($this->manifest['configDependencies']) || !empty($this->manifest['pnpm']['configDependencies'])) {
                 return 'pnpm configuration dependencies may install or execute code during audit; use a separately reviewed configuration.';
@@ -102,100 +116,7 @@ final readonly class JavaScriptLockfile
                 $directory = $parent;
             }
         }
-        if ($this->manager !== 'bun' || $this->path === null) {
-            return null;
-        }
-
-        $lock = self::readJson($this->path, true);
-        if (!empty($this->manifest['workspaces']) || is_array($lock['workspaces'] ?? null) && count($lock['workspaces']) > 1) {
-            return 'Bun workspace audit coverage cannot be verified for every workspace and scope; audit workspace projects separately.';
-        }
-
-        $registryProblem = $this->bunRegistryProblem();
-        if ($registryProblem !== null) {
-            return $registryProblem;
-        }
-
-        if (!in_array($lock['lockfileVersion'] ?? null, [0, 1], true) || !is_array($lock['packages'] ?? null)) {
-            return 'Bun audit coverage cannot be verified for this lockfile format.';
-        }
-
-        $names = [];
-        foreach ($lock['packages'] as $package) {
-            if (!is_array($package) || !is_string($package[0] ?? null) || preg_match('~^(@[^/]+/[^@/]+|[^@/]+)@\d+\.\d+\.\d+(?:[-+].*)?$~D', $package[0], $identity) !== 1 || ($package[1] ?? null) !== '') {
-                return 'Bun audit registry coverage cannot be verified for non-registry dependencies or explicit package registry/tarball URLs.';
-            }
-
-            // Bun 1.3.14 filters and visits by name, conflating locked versions and skipping their descendants.
-            if ($scope === 'production' && isset($names[$identity[1]])) {
-                return 'Bun production audit coverage cannot be verified for duplicate locked package names; native traversal may include development versions or omit production descendants.';
-            }
-
-            $names[$identity[1]] = true;
-        }
-
-        return null;
-    }
-
-    private function bunRegistryProblem(): ?string
-    {
-        $directories = [];
-        $directory = base_path();
-        while (true) {
-            $directories[] = $directory;
-            $parent = dirname($directory);
-            if ($parent === $directory) {
-                break;
-            }
-            $directory = $parent;
-        }
-
-        // Bun 1.3.14 loads user config from XDG_CONFIG_HOME or HOME in addition to project config.
-        foreach (['HOME', 'XDG_CONFIG_HOME'] as $variable) {
-            $homeDirectory = getenv($variable);
-            if (is_string($homeDirectory) && $homeDirectory !== '') {
-                $directories[] = $homeDirectory;
-            }
-        }
-
-        $npmrcPaths = [];
-        foreach (array_unique($directories) as $directory) {
-            foreach (['bunfig.toml', '.bunfig.toml'] as $filename) {
-                if (file_exists($directory . '/' . $filename)) {
-                    // shortcut: without a TOML parser, even quoted/inline install.scopes cannot be ruled out safely.
-                    return 'Bun registry coverage cannot be verified with project, ancestor, or user Bun configuration; validate registry coverage separately.';
-                }
-            }
-            $npmrcPaths[] = $directory . '/.npmrc';
-        }
-        foreach (['npm_config_userconfig', 'NPM_CONFIG_USERCONFIG', 'npm_config_globalconfig', 'NPM_CONFIG_GLOBALCONFIG'] as $variable) {
-            $path = getenv($variable);
-            if (is_string($path) && $path !== '') {
-                $npmrcPaths[] = $path;
-            }
-        }
-
-        foreach (array_unique($npmrcPaths) as $path) {
-            if (!file_exists($path)) {
-                continue;
-            }
-            $contents = @file_get_contents($path);
-            if ($contents === false) {
-                return 'Bun registry configuration could not be read before invoking the audit.';
-            }
-            foreach (preg_split('/\R/', $contents) ?: [] as $line) {
-                $line = trim($line);
-                if ($line === '' || str_starts_with($line, '#') || str_starts_with($line, ';')) {
-                    continue;
-                }
-                $key = strtolower(trim(explode('=', $line, 2)[0], " \t\"'"));
-                if (str_starts_with($line, '[') || str_contains($key, ':registry') || in_array($key, ['userconfig', 'globalconfig'], true)) {
-                    return 'Bun audit JSON omits dependencies assigned to separate registries; scoped or redirected npm registry configuration leaves audit coverage unverified.';
-                }
-            }
-        }
-
-        return null;
+        return $this->manager === 'bun' ? $this->bunCoverageProblem($scope) : null;
     }
 
     /** A message means stale; exceptions mean synchronization could not be verified. */
@@ -205,43 +126,71 @@ final readonly class JavaScriptLockfile
             throw new RuntimeException('A JavaScript manifest and lockfile are required to verify synchronization.');
         }
 
-        // shortcut: workspace manifests and resolver configuration need manager-specific validation before claiming synchronization.
+        // Unsupported resolver settings prevent a reliable comparison of declared and locked dependencies.
         foreach (['workspaces', 'overrides', 'resolutions', 'pnpm', 'catalog', 'catalogs', 'patchedDependencies', 'dependenciesMeta', 'peerDependenciesMeta', 'publishConfig'] as $key) {
+            if ($key === 'workspaces' && $this->manager === 'npm') {
+                continue;
+            }
             if (!empty($this->manifest[$key])) {
                 throw new RuntimeException(sprintf('Cannot verify JavaScript lockfile synchronization for package.json %s; validate it with the package manager separately.', $key));
             }
         }
 
-        if ($this->manager === 'pnpm') {
-            $root = $this->pnpmRoot();
-        } else {
-            $lock = self::readJson($this->path, $this->manager === 'bun');
-            $roots = $this->manager === 'bun' ? ($lock['workspaces'] ?? null) : ($lock['packages'] ?? []);
-            if (!is_array($roots)) {
-                throw new RuntimeException(sprintf('Cannot verify synchronization for this %s format; regenerate a modern lockfile.', $this->path));
-            }
-
-            if ($this->manager === 'bun' && (!in_array($lock['lockfileVersion'] ?? null, [0, 1], true) || count($roots) !== 1 || !is_array($roots[''] ?? null))) {
-                throw new RuntimeException('Cannot verify synchronization for this Bun lockfile version or workspace layout.');
-            }
-
-            if ($this->manager === 'npm' && isset($lock['lockfileVersion']) && !in_array($lock['lockfileVersion'], [2, 3], true)) {
-                throw new RuntimeException('Cannot verify synchronization for this npm lockfile version; versions 2 and 3 are supported.');
-            }
-
-            if ($this->manager === 'npm' && count(array_filter(array_keys($roots), static fn (mixed $path): bool => is_string($path) && $path !== '' && !str_contains($path, 'node_modules/'))) > 0) {
-                throw new RuntimeException('Cannot verify synchronization for npm workspace manifests.');
-            }
-
-            $root = $roots[''] ?? [];
+        if ($this->manager === 'yarn') {
+            return YarnLock::synchronizationProblem($this->manifest);
         }
+        if ($this->manager === 'pnpm') {
+            return $this->pnpmSynchronizationProblem($this->manifest);
+        }
+        $lock = self::readJson($this->path, $this->manager === 'bun');
+        $roots = $this->manager === 'bun' ? ($lock['workspaces'] ?? null) : ($lock['packages'] ?? []);
+        if (!is_array($roots)) {
+            throw new RuntimeException(sprintf('Cannot verify synchronization for this %s format; regenerate a modern lockfile.', $this->path));
+        }
+
+        if ($this->manager === 'bun' && (!in_array($lock['lockfileVersion'] ?? null, [0, 1], true) || count($roots) !== 1 || !is_array($roots[''] ?? null))) {
+            throw new RuntimeException('Cannot verify synchronization for this Bun lockfile version or workspace layout.');
+        }
+
+        if ($this->manager === 'npm' && isset($lock['lockfileVersion']) && !in_array($lock['lockfileVersion'], [2, 3], true)) {
+            throw new RuntimeException('Cannot verify synchronization for this npm lockfile version; versions 2 and 3 are supported.');
+        }
+
+        if ($this->manager === 'npm' && !empty($this->manifest['workspaces'])) {
+            $problem = NpmWorkspaces::synchronizationProblem($this->manifest, $roots);
+            if ($problem !== null) {
+                return $problem;
+            }
+        } elseif ($this->manager === 'npm' && count(array_filter(array_keys($roots), static fn (mixed $path): bool => is_string($path) && $path !== '' && !str_contains($path, 'node_modules/'))) > 0) {
+            throw new RuntimeException('Cannot verify synchronization for npm workspace manifests.');
+        }
+
+        $root = $roots[''] ?? [];
 
         if (!is_array($root)) {
             throw new RuntimeException(sprintf('%s has an invalid root dependency declaration.', $this->path));
         }
 
+        $problem = $this->dependencyProblem($this->manifest, $root);
+        if ($problem !== null) {
+            return $problem;
+        }
+
+        if ($this->manager === 'npm' && !isset($roots[''])) {
+            throw new RuntimeException('The npm lockfile does not contain a root package declaration.');
+        }
+
+        return null;
+    }
+
+    /**
+     * @param array<string, mixed> $manifest
+     * @param array<mixed> $root
+     */
+    private function dependencyProblem(array $manifest, array $root): ?string
+    {
         foreach (['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies'] as $key) {
-            $declared = $this->dependencies($this->manifest[$key] ?? [], $key);
+            $declared = $this->dependencies($manifest[$key] ?? [], $key);
             $locked = $this->dependencies($root[$key] ?? [], $key);
             if ($this->manager === 'pnpm' && $key === 'peerDependencies' && $declared !== []) {
                 throw new RuntimeException('pnpm importers do not record root peer dependency declarations; synchronization cannot be fully verified.');
@@ -270,11 +219,11 @@ final readonly class JavaScriptLockfile
             }
 
             if ($this->manager === 'pnpm' && in_array($key, ['dependencies', 'devDependencies'], true) || $this->manager === 'npm' && $key === 'dependencies') {
-                $declared = array_diff_key($declared, $this->dependencies($this->manifest['optionalDependencies'] ?? [], 'optionalDependencies'));
+                $declared = array_diff_key($declared, $this->dependencies($manifest['optionalDependencies'] ?? [], 'optionalDependencies'));
             }
 
             if ($this->manager === 'pnpm' && $key === 'devDependencies') {
-                $declared = array_diff_key($declared, $this->dependencies($this->manifest['dependencies'] ?? [], 'dependencies'));
+                $declared = array_diff_key($declared, $this->dependencies($manifest['dependencies'] ?? [], 'dependencies'));
             }
 
             ksort($declared);
@@ -284,42 +233,7 @@ final readonly class JavaScriptLockfile
             }
         }
 
-        if ($this->manager === 'npm' && !isset($roots[''])) {
-            throw new RuntimeException('The npm lockfile does not contain a root package declaration.');
-        }
-
         return null;
-    }
-
-    /** @return array<string, mixed> */
-    private function pnpmRoot(): array
-    {
-        if (!class_exists(Yaml::class)) {
-            throw new RuntimeException('Symfony Yaml is required to verify pnpm lockfile synchronization.');
-        }
-
-        if (is_file(base_path('pnpm-workspace.yaml'))) {
-            $workspace = Yaml::parseFile(base_path('pnpm-workspace.yaml'));
-            if (!is_array($workspace) || array_intersect(array_keys($workspace), ['packages', 'catalog', 'catalogs', 'overrides', 'patchedDependencies', 'packageExtensions']) !== []) {
-                throw new RuntimeException('Cannot verify pnpm workspace or resolver configuration synchronization.');
-            }
-        }
-
-        $lock = Yaml::parseFile(base_path($this->path ?? 'pnpm-lock.yaml'));
-        if (!is_array($lock) || !in_array($lock['lockfileVersion'] ?? null, [9, 9.0, '9', '9.0'], true)) {
-            throw new RuntimeException('Cannot verify pnpm synchronization: only lockfileVersion 9 is supported.');
-        }
-
-        if (!empty($lock['settings']['excludeLinksFromLockfile']) || !empty($lock['overrides']) || !empty($lock['patchedDependencies'])) {
-            throw new RuntimeException('Cannot verify pnpm synchronization with excluded links, overrides, or patches.');
-        }
-
-        $importers = $lock['importers'] ?? null;
-        if (!is_array($importers) || count($importers) !== 1 || !is_array($importers['.'] ?? null)) {
-            throw new RuntimeException('Cannot verify pnpm synchronization: expected one root importer; workspace manifests need separate validation.');
-        }
-
-        return $importers['.'];
     }
 
     /** @return array<array-key, mixed> */
@@ -341,10 +255,7 @@ final readonly class JavaScriptLockfile
         }
 
         if ($jsonc) {
-            // Preserve quoted strings while removing JSONC comments and trailing commas.
-            $strings = '"(?:[^"\\\\]|\\\\.)*"(*SKIP)(*F)|';
-            $contents = preg_replace('~' . $strings . '//[^\r\n]*|/\*[\s\S]*?\*/~', ' ', $contents) ?? '';
-            $contents = preg_replace('~' . $strings . ',\s*(?=[}\]])~', '', $contents) ?? '';
+            $contents = \Dgtlss\Warden\Support\JsonComments::strip($contents);
         }
 
         try {
