@@ -12,6 +12,8 @@ use Illuminate\Support\Facades\Http;
 
 class SlackChannel implements ReportNotificationChannel
 {
+    private const MAX_BLOCKS = 50;
+
     protected ?string $webhookUrl;
 
     public function __construct()
@@ -49,15 +51,13 @@ class SlackChannel implements ReportNotificationChannel
             );
             $blocks = $this->buildFindingsBlocks($findings);
             $blocks[1]['text']['text'] = explode("\n", $body)[0];
-            if (count($blocks) <= 50) {
-                $payload['blocks'] = $blocks;
-                foreach ($blocks as $block) {
-                    $blockText = $block['text']['text'] ?? $block['elements'][0]['text'] ?? '';
-                    $limit = $block['type'] === 'header' ? 150 : 3000;
-                    if (mb_strlen($blockText, 'UTF-8') > $limit) {
-                        unset($payload['blocks']);
-                        break;
-                    }
+            $payload['blocks'] = $blocks;
+            foreach ($blocks as $block) {
+                $blockText = $block['text']['text'] ?? $block['elements'][0]['text'] ?? '';
+                $limit = $block['type'] === 'header' ? 150 : 3000;
+                if (mb_strlen($blockText, 'UTF-8') > $limit) {
+                    unset($payload['blocks']);
+                    break;
                 }
             }
         }
@@ -146,6 +146,7 @@ class SlackChannel implements ReportNotificationChannel
             ]
         ];
 
+        $findingBlocks = [];
         foreach ($findings as $finding) {
             $severityEmoji = match($finding['severity']) {
                 'critical' => '🔴',
@@ -181,20 +182,20 @@ class SlackChannel implements ReportNotificationChannel
                 $text .= sprintf("\n*Location:* `%s`", $location);
             }
 
-            $blocks[] = [
+            $blocksOfFinding = [[
                 'type' => 'section',
                 'text' => [
                     'type' => 'mrkdwn',
                     'text' => $text
                 ]
-            ];
+            ]];
 
             if (!empty($finding['cve'])) {
                 $reference = (string) $finding['cve'];
                 $referenceUrl = filter_var($reference, FILTER_VALIDATE_URL)
                     ? $reference
                     : 'https://www.cve.org/CVERecord?id=' . rawurlencode($reference);
-                $blocks[] = [
+                $blocksOfFinding[] = [
                     'type' => 'context',
                     'elements' => [
                         [
@@ -208,9 +209,11 @@ class SlackChannel implements ReportNotificationChannel
                     ]
                 ];
             }
+
+            $findingBlocks[] = $blocksOfFinding;
         }
 
-        return $blocks;
+        return $this->limitBlocks($blocks, $findingBlocks, 'findings');
     }
 
     /**
@@ -242,20 +245,53 @@ class SlackChannel implements ReportNotificationChannel
             ]
         ];
 
+        $packageBlocks = [];
         foreach ($abandonedPackages as $abandonedPackage) {
             $text = sprintf('• `%s`', $abandonedPackage['package']);
             if (!empty($abandonedPackage['replacement'])) {
                 $text .= sprintf(' → Recommended: `%s`', $abandonedPackage['replacement']);
             }
 
-            $blocks[] = [
+            $packageBlocks[] = [[
                 'type' => 'section',
                 'text' => [
                     'type' => 'mrkdwn',
                     'text' => $text
                 ]
-            ];
+            ]];
         }
+
+        return $this->limitBlocks($blocks, $packageBlocks, 'abandoned packages');
+    }
+
+    /**
+     * @param array<array<string, mixed>> $blocks
+     * @param array<array<array<string, mixed>>> $itemBlocks
+     * @return array<array<string, mixed>>
+     */
+    private function limitBlocks(array $blocks, array $itemBlocks, string $itemName): array
+    {
+        if (count($blocks) + count(array_merge(...$itemBlocks)) <= self::MAX_BLOCKS) {
+            return array_merge($blocks, ...$itemBlocks);
+        }
+
+        $shown = 0;
+        foreach ($itemBlocks as $blocksOfItem) {
+            if (count($blocks) + count($blocksOfItem) >= self::MAX_BLOCKS) {
+                break;
+            }
+
+            array_push($blocks, ...$blocksOfItem);
+            ++$shown;
+        }
+
+        $blocks[] = [
+            'type' => 'section',
+            'text' => [
+                'type' => 'mrkdwn',
+                'text' => sprintf('_And %d more %s. See the full audit output for the remaining details._', count($itemBlocks) - $shown, $itemName)
+            ]
+        ];
 
         return $blocks;
     }

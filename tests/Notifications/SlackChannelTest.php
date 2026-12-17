@@ -72,9 +72,9 @@ final class SlackChannelTest extends TestCase
     public static function payloadLimits(): iterable
     {
         yield 'exactly 50 blocks' => [47, null, 'Finding', 'MyApp', true];
-        yield 'over 50 blocks' => [48, null, 'Finding', 'MyApp', false];
+        yield 'over 50 blocks' => [48, null, 'Finding', 'MyApp', true];
         yield 'references within limit' => [23, 'CVE-2026-00001', 'Finding', 'MyApp', true];
-        yield 'references exceed limit' => [24, 'CVE-2026-00001', 'Finding', 'MyApp', false];
+        yield 'references exceed limit' => [24, 'CVE-2026-00001', 'Finding', 'MyApp', true];
         yield 'long section' => [1, null, str_repeat('🔒', 3000), 'MyApp', false];
         yield 'long reference context' => [1, str_repeat('R', 3000), 'Finding', 'MyApp', false];
         yield 'long header' => [1, null, 'Finding', str_repeat('🛡', 150), false];
@@ -82,7 +82,7 @@ final class SlackChannelTest extends TestCase
 
     public function testOversizedFallbackIsTruncatedAndRemainsValidUnicode(): void
     {
-        $finding = new Finding('test.rule', 'test', str_repeat('🔒', 1000), Severity::High, 'Description');
+        $finding = new Finding('test.rule', 'test', str_repeat('🔒', 3000), Severity::High, 'Description');
 
         (new SlackChannel())->sendReport($this->report(array_fill(0, 100, $finding)));
 
@@ -92,6 +92,22 @@ final class SlackChannelTest extends TestCase
         self::assertTrue(mb_check_encoding($payload['text'], 'UTF-8'));
         self::assertStringContainsString('100 blocking findings, 0 advisory findings, 0 scan errors', $payload['text']);
         self::assertStringEndsWith('[Report truncated. See full audit output for remaining details.]', $payload['text']);
+    }
+
+    public function testReportsOverTheBlockLimitShowTheMostSevereFindingsAndCountTheRest(): void
+    {
+        $medium = new Finding('composer.advisory', 'composer', 'Medium finding', Severity::Medium, 'Description', reference: 'CVE-2026-00002');
+        $critical = new Finding('composer.advisory', 'composer', 'Critical finding', Severity::Critical, 'Description', reference: 'CVE-2026-00001');
+
+        (new SlackChannel())->sendReport($this->report([...array_fill(0, 30, $medium), $critical]));
+
+        Http::assertSentCount(1);
+        $payload = Http::recorded()[0][0]->data();
+        self::assertCount(50, $payload['blocks']);
+        self::assertStringContainsString('31 blocking findings, 0 advisory findings, 0 scan errors', $payload['blocks'][1]['text']['text']);
+        self::assertStringContainsString('Critical finding', $payload['blocks'][3]['text']['text']);
+        self::assertSame('_And 8 more findings. See the full audit output for the remaining details._', $payload['blocks'][49]['text']['text']);
+        self::assertStringContainsString('Medium finding', $payload['text']);
     }
 
     public function testIncompleteReportsRetainErrorsAndFindingsInText(): void
@@ -145,6 +161,19 @@ final class SlackChannelTest extends TestCase
         self::assertSame('*1 vulnerabilities found*', $payload['blocks'][1]['text']['text']);
         self::assertSame("🟠 *High* - Finding\n*Package:* `vendor/package`\n*Source:* composer", $payload['blocks'][3]['text']['text']);
         self::assertSame('*Reference:* <https://www.cve.org/CVERecord?id=CVE-2026-00001|CVE-2026-00001>', $payload['blocks'][4]['elements'][0]['text']);
+    }
+
+    public function testAbandonedPackagesOverTheBlockLimitCountTheRest(): void
+    {
+        $packages = array_map(static fn (int $number): array => ['package' => 'vendor/package-' . $number, 'replacement' => null], range(1, 60));
+
+        (new SlackChannel())->sendAbandonedPackages($packages);
+
+        Http::assertSentCount(1);
+        $payload = Http::recorded()[0][0]->data();
+        self::assertCount(50, $payload['blocks']);
+        self::assertSame('• `vendor/package-1`', $payload['blocks'][3]['text']['text']);
+        self::assertSame('_And 14 more abandoned packages. See the full audit output for the remaining details._', $payload['blocks'][49]['text']['text']);
     }
 
     /** @param list<Finding> $findings */
