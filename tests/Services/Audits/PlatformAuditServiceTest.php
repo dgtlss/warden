@@ -66,4 +66,19 @@ final class PlatformAuditServiceTest extends TestCase
 
         self::assertSame(['platform.php.eol'], array_map(static fn ($finding): string => $finding->id, $auditResult->findings));
     }
+
+    public function testNewestSupportedPhpIsNotReportedAsEndOfLife(): void
+    {
+        $service = new class extends PlatformAuditService {
+            protected function phpVersion(): string { return '8.6.1'; }
+
+            protected function laravelVersion(): ?string { return null; }
+
+            protected function composerPlatformPhp(): ?string { return null; }
+        };
+
+        $auditResult = $service->run(new AuditContext(scannedAt: CarbonImmutable::parse('2026-12-21')));
+
+        self::assertSame([], $auditResult->findings);
+    }
 }
