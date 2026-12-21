@@ -33,7 +33,7 @@
         }
     ],
     "require": {
-        "php": ">=8.3 <8.6",
+        "php": ">=8.3 <8.7",
         "illuminate/console": "^12.0|^13.0",
         "illuminate/contracts": "^12.0|^13.0",
         "illuminate/encryption": "^12.0|^13.0",
@@ -41,7 +41,7 @@
         "illuminate/support": "^12.0|^13.0",
         "guzzlehttp/guzzle": "^7.0",
         "composer/semver": "^3.4",
-        "nikic/php-parser": "^5.8",
+        "nikic/php-parser": "^5.9",
         "opis/json-schema": "^2.4",
         "symfony/console": "^7.2|^8.0",
         "symfony/finder": "^7.2|^8.0",

@@ -19,9 +19,11 @@ jobs:
           - { php: '8.3', laravel: '12', testbench: '^10.9' }
           - { php: '8.4', laravel: '12', testbench: '^10.9' }
           - { php: '8.5', laravel: '12', testbench: '^10.9' }
+          - { php: '8.6', laravel: '12', testbench: '^10.9' }
           - { php: '8.3', laravel: '13', testbench: '^11.0' }
           - { php: '8.4', laravel: '13', testbench: '^11.0' }
           - { php: '8.5', laravel: '13', testbench: '^11.0' }
+          - { php: '8.6', laravel: '13', testbench: '^11.0' }
 
     name: PHP ${{ matrix.php }} / Laravel ${{ matrix.laravel }}
 

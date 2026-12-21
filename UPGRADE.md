@@ -16,7 +16,7 @@ Warden 2.0 is a CI-first major release. Review the following changes before upda
 
 ## Supported Platforms
 
-- PHP 8.3–8.5
+- PHP 8.3–8.6
 - Laravel 12–13
 - Install with `composer require --dev dgtlss/warden`
 

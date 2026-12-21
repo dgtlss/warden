@@ -37,7 +37,7 @@ If you have ideas for new features or improvements:
 6. Push to the branch (`git push origin feature/amazing-feature`)
 7. Open a Pull Request
 
-Warden targets PHP 8.3–8.5 and Laravel 12–13. New behavior must work across that declared compatibility matrix.
+Warden targets PHP 8.3–8.6 and Laravel 12–13. New behavior must work across that declared compatibility matrix.
 
 #### Pull Request Guidelines
 

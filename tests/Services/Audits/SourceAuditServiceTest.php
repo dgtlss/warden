@@ -260,6 +260,31 @@ PHP);
         self::assertFalse($auditResult->succeeded());
     }
 
+    public function testSyntaxFromTheNewestSupportedPhpIsScanned(): void
+    {
+        // The fixture stays a string so this test file itself parses on every supported PHP version.
+        $this->write('app/PartialApplication.php', <<<'PHP'
+<?php
+
+namespace App;
+
+class PartialApplication
+{
+    public function run(): callable
+    {
+        $map = array_map(?, [1, 2, 3]);
+
+        return $map;
+    }
+}
+PHP);
+
+        $auditResult = $this->service()->run(new AuditContext());
+
+        self::assertNotContains('parse_error', array_map(static fn ($error): string => $error->code, $auditResult->errors));
+        self::assertTrue($auditResult->succeeded());
+    }
+
     public function testPhp85SyntaxIsAccepted(): void
     {
         $this->write('app/Pipeline.php', '<?php $result = "warden" |> strtoupper(...);');

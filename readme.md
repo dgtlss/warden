@@ -26,7 +26,7 @@ Warden is free, MIT-licensed and independently maintained. If it protects your p
 
 ## Requirements
 
-- PHP 8.3–8.5
+- PHP 8.3–8.6
 - Laravel 12 or 13
 - Composer 2
 - The matching CLI for projects with a JavaScript lockfile (npm, pnpm, Bun or Yarn 4)

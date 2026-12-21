@@ -20,6 +20,7 @@ class PlatformAuditService implements AuditServiceInterface
         '8.3' => ['active' => '2025-12-31', 'security' => '2027-12-31'],
         '8.4' => ['active' => '2026-12-31', 'security' => '2028-12-31'],
         '8.5' => ['active' => '2027-12-31', 'security' => '2029-12-31'],
+        '8.6' => ['active' => '2028-12-31', 'security' => '2030-12-31'],
     ];
 
     /** @var array<int|string, array{active: string, security: string}> */
